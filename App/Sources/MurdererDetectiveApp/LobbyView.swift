@@ -9,6 +9,7 @@ struct LobbyView: View {
     @State private var hostAddress: String = "127.0.0.1"
     @State private var portText: String = "47890"
     @State private var autoFillBots: Bool = true
+    @State private var showArchiveSheet: Bool = false
 
     var body: some View {
         HStack(spacing: 28) {
@@ -23,9 +24,28 @@ struct LobbyView: View {
                             .shadow(color: .black.opacity(0.6), radius: 8, y: 3)
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("《凶手查案》")
-                            .font(.system(size: 36, weight: .heavy, design: .monospaced))
-                            .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.45))
+                        HStack(spacing: 10) {
+                            Text("《凶手查案》")
+                                .font(.system(size: 36, weight: .heavy, design: .monospaced))
+                                .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.45))
+                            Spacer()
+                            let rank = session.archive.rankInfo
+                            Button {
+                                showArchiveSheet = true
+                            } label: {
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("🗂 档案室 · Lv.\(rank.level) \(rank.title)")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    Text("称号 \(session.archive.unlockedTitleIDs.count)/\(PlayerArchive.titleCatalog.count) · 胜 \(session.archive.personalWins)")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundColor(.yellow.opacity(0.9))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(red: 0.24, green: 0.28, blue: 0.40))
+                        }
                         Text("多人联机像素推理 · 全员心里有鬼 · 物理级栽赃")
                             .font(.system(.subheadline, design: .monospaced))
                             .foregroundColor(.gray)
@@ -52,9 +72,63 @@ struct LobbyView: View {
                             ForEach(session.scenarioSummaries) { item in
                                 scenarioCoverCard(item)
                             }
-                            comingSoonCard(title: "跨海卧铺火车", subtitle: "隧道停电 · 急刹锁门 · 即将开放")
                         }
                         .padding(.vertical, 2)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("节奏模式")
+                            .font(.system(.caption, design: .monospaced).bold())
+                            .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.45))
+                            .frame(width: 60, alignment: .leading)
+                        Picker("节奏", selection: $session.selectedPaceMode) {
+                            ForEach(MatchPaceMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: session.selectedPaceMode) { _, newMode in
+                            if session.mode == .hosting {
+                                session.send(.setPaceMode(mode: newMode))
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("夜局词条")
+                            .font(.system(.caption, design: .monospaced).bold())
+                            .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.45))
+                            .frame(width: 60, alignment: .leading)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                modifierChip(title: "🎲 随机", selected: session.selectedNightModifier == nil) {
+                                    session.selectedNightModifier = nil
+                                    if session.mode == .hosting {
+                                        session.send(.setNightModifier(modifier: nil))
+                                    }
+                                }
+                                ForEach(NightModifier.allCases) { mod in
+                                    modifierChip(title: "\(mod.icon) \(mod.title)", selected: session.selectedNightModifier == mod) {
+                                        session.selectedNightModifier = mod
+                                        if session.mode == .hosting {
+                                            session.send(.setNightModifier(modifier: mod))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let mod = session.selectedNightModifier {
+                        Text(mod.summary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.orange.opacity(0.95))
+                    } else {
+                        Text("随机抽取词条：可能全员带刀、长夜雷暴、双倍脏证背刺或黎明急行！")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.gray)
                     }
                 }
 
@@ -110,6 +184,8 @@ struct LobbyView: View {
                         }
                         HStack {
                             Button("开始游戏") {
+                                session.send(.setPaceMode(mode: session.selectedPaceMode))
+                                session.send(.setNightModifier(modifier: session.selectedNightModifier))
                                 session.send(.startMatch(fillWithBots: autoFillBots))
                             }
                             .buttonStyle(.borderedProminent)
@@ -219,6 +295,9 @@ struct LobbyView: View {
             .frame(maxWidth: 460)
         }
         .padding(38)
+        .sheet(isPresented: $showArchiveSheet) {
+            ArchiveSheetView(session: session, isPresented: $showArchiveSheet)
+        }
     }
 
     private func describe(_ result: NWBrowser.Result) -> String {
@@ -332,40 +411,264 @@ struct LobbyView: View {
     }
 
     @ViewBuilder
-    private func comingSoonCard(title: String, subtitle: String) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            LinearGradient(
-                colors: [Color(red: 0.11, green: 0.13, blue: 0.18), Color(red: 0.08, green: 0.09, blue: 0.12)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .overlay(
-                VStack(spacing: 4) {
-                    Text("🚂")
-                        .font(.system(size: 32))
-                        .opacity(0.45)
-                    Text("敬请期待")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+    private func modifierChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(selected ? Color.yellow.opacity(0.28) : Color.white.opacity(0.08))
+                .foregroundColor(selected ? .yellow : .white.opacity(0.85))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(selected ? Color.yellow : Color.white.opacity(0.18), lineWidth: selected ? 1.5 : 1)
+                )
+                .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct ArchiveSheetView: View {
+    @ObservedObject var session: GameSessionController
+    @Binding var isPresented: Bool
+    @State private var selectedTab: Int = 0
+    @State private var viewingNewspaperPath: String?
+
+    var body: some View {
+        let archive = session.archive
+        let rank = archive.rankInfo
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("🗂 黑松林档案室")
+                        .font(.system(.title2, design: .monospaced).bold())
+                        .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.45))
+                    Text("Lv.\(rank.level) \(rank.title) · 总经验 \(archive.totalXP) XP")
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundColor(.gray)
                 }
-            )
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 14, weight: .bold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.65))
-                Text(subtitle)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.gray)
-                    .lineLimit(1)
+                Spacer()
+                if viewingNewspaperPath != nil {
+                    Button("返回列表") {
+                        viewingNewspaperPath = nil
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Button("关闭") {
+                    isPresented = false
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
             }
-            .padding(10)
+
+            if let path = viewingNewspaperPath, let img = NSImage(contentsOfFile: path) {
+                ScrollView {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: 620)
+                        .cornerRadius(8)
+                        .shadow(radius: 10)
+                        .frame(maxWidth: .infinity)
+                }
+            } else {
+                rankSummary(archive, rank: rank)
+                archivePicker(archive)
+                archiveTab(archive)
+            }
         }
-        .frame(width: 196, height: 164)
-        .cornerRadius(10)
+        .padding(20)
+        .frame(minWidth: 740, minHeight: 540)
+    }
+
+    private func rankSummary(_ archive: PlayerArchive, rank: (title: String, level: Int, progress: Double, nextXP: Int)) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ProgressView(value: rank.progress)
+                .tint(.yellow)
+            HStack(spacing: 14) {
+                statBadge("总对局", "\(archive.totalMatches)", .white)
+                statBadge("个人脱身/获胜", "\(archive.personalWins)", .green)
+                statBadge("最高单局分", "\(archive.bestScore)", .yellow)
+                statBadge("当前/最高连胜", "\(archive.currentWinStreak)/\(archive.bestWinStreak)", .cyan)
+                statBadge("背刺次数", "\(archive.totalBetrayals)", .pink)
+                statBadge("冤种背锅", "\(archive.wronglyJailed)", .orange)
+            }
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.35))
+        .cornerRadius(8)
+    }
+
+    private func archivePicker(_ archive: PlayerArchive) -> some View {
+        Picker("栏目", selection: $selectedTab) {
+            Text("🏆 称号集邮墙 (\(archive.unlockedTitleIDs.count)/\(PlayerArchive.titleCatalog.count))").tag(0)
+            Text("🎯 悬赏挑战 (\(archive.completedBountyIDs.count)/\(PlayerArchive.bounties.count))").tag(1)
+            Text("📰 历史战绩与小报 (\(archive.matches.count))").tag(2)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    @ViewBuilder
+    private func archiveTab(_ archive: PlayerArchive) -> some View {
+        ScrollView {
+            if selectedTab == 0 {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 2), spacing: 10) {
+                    ForEach(PlayerArchive.titleCatalog) { entry in
+                        titleCard(entry, count: archive.titleCounts[entry.id] ?? 0)
+                    }
+                }
+            } else if selectedTab == 1 {
+                VStack(spacing: 10) {
+                    ForEach(PlayerArchive.bounties) { bounty in
+                        bountyCard(bounty, archive: archive)
+                    }
+                }
+            } else if archive.matches.isEmpty {
+                Text("还没有对局记录，快去开黑赢下你的第一张头版号外吧！")
+                    .font(.callout)
+                    .foregroundColor(.gray)
+                    .padding(.vertical, 32)
+                    .frame(maxWidth: .infinity)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(archive.matches) { rec in
+                        matchRow(rec)
+                    }
+                }
+            }
+        }
+    }
+
+    private func titleCard(_ entry: TitleCatalogEntry, count: Int) -> some View {
+        let unlocked = count > 0
+        return HStack(alignment: .top, spacing: 10) {
+            Text(unlocked ? entry.emoji : "🔒")
+                .font(.system(size: 26))
+                .frame(width: 36, height: 36)
+                .background(unlocked ? Color.yellow.opacity(0.22) : Color.white.opacity(0.06))
+                .cornerRadius(8)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(entry.title)
+                        .font(.system(.callout, design: .monospaced).bold())
+                        .foregroundColor(unlocked ? .yellow : .gray)
+                    Spacer()
+                    if unlocked {
+                        Text("×\(count)")
+                            .font(.caption.bold())
+                            .foregroundColor(.green)
+                    }
+                }
+                Text(entry.hint)
+                    .font(.caption2)
+                    .foregroundColor(unlocked ? .white.opacity(0.82) : .gray.opacity(0.85))
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(unlocked ? Color.yellow.opacity(0.10) : Color.white.opacity(0.04))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.14), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(unlocked ? Color.yellow.opacity(0.65) : Color.white.opacity(0.1), lineWidth: 1)
         )
+        .cornerRadius(8)
+    }
+
+    private func bountyCard(_ bounty: BountyEntry, archive: PlayerArchive) -> some View {
+        let progress = archive.bountyProgress(for: bounty)
+        let completed = archive.completedBountyIDs.contains(bounty.id)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("\(completed ? "✅" : "🎯") \(bounty.title)")
+                    .font(.system(.callout, design: .monospaced).bold())
+                    .foregroundColor(completed ? .green : .white)
+                Spacer()
+                Text("+\(bounty.xpReward) XP")
+                    .font(.caption.bold())
+                    .foregroundColor(.yellow)
+            }
+            Text(bounty.description)
+                .font(.caption2)
+                .foregroundColor(.gray)
+            HStack {
+                ProgressView(value: Double(progress), total: Double(max(1, bounty.targetCount)))
+                    .tint(completed ? .green : .orange)
+                Text("\(progress)/\(bounty.targetCount)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(completed ? .green : .white)
+            }
+        }
+        .padding(10)
+        .background(completed ? Color.green.opacity(0.10) : Color.white.opacity(0.05))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(completed ? Color.green.opacity(0.55) : Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .cornerRadius(8)
+    }
+
+    private func matchRow(_ rec: ArchivedMatchRecord) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(rec.scenarioTitle)
+                        .font(.system(.callout, design: .monospaced).bold())
+                        .foregroundColor(.white)
+                    Text("\(rec.modifierIcon) \(rec.modifierTitle)")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.24))
+                        .foregroundColor(.orange)
+                        .cornerRadius(4)
+                    Text(rec.paceModeTitle)
+                        .font(.caption2)
+                        .foregroundColor(.gray)
+                }
+                Text("结局：\(rec.endingTitle) · 判决：\(rec.verdictTitle) · 背刺 \(rec.betrayalCount) 次")
+                    .font(.caption2)
+                    .foregroundColor(rec.personalVictory ? .green : .orange)
+                if !rec.earnedTitles.isEmpty {
+                    Text("获得称号：" + rec.earnedTitles.joined(separator: "、"))
+                        .font(.caption2)
+                        .foregroundColor(.yellow)
+                }
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 5) {
+                Text("\(rec.score) 分")
+                    .font(.system(.headline, design: .monospaced).bold())
+                    .foregroundColor(rec.personalVictory ? .green : .white)
+                if let np = rec.newspaperPath, FileManager.default.fileExists(atPath: np) {
+                    Button("📰 查看号外") {
+                        viewingNewspaperPath = np
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.05))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(rec.personalVictory ? Color.green.opacity(0.45) : Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .cornerRadius(8)
+    }
+
+    private func statBadge(_ label: String, _ value: String, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.system(.headline, design: .monospaced).bold())
+                .foregroundColor(color)
+            Text(label)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(.gray)
+        }
+        .frame(maxWidth: .infinity)
     }
 }

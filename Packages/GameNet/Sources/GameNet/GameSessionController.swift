@@ -22,6 +22,10 @@ public final class GameSessionController: ObservableObject {
     @Published public var discoveredResults: [NWBrowser.Result] = []
     @Published public var hostingPort: UInt16 = 0
     @Published public var errorMessage: String?
+    @Published public var archive: PlayerArchive = PlayerArchiveStore.load()
+    @Published public var selectedPaceMode: MatchPaceMode = .blitz
+    @Published public var selectedNightModifier: NightModifier? = nil
+    @Published public var lastArchiveRewardText: String?
     public let voice = VoiceChatManager()
 
     private var hostEngine: MatchEngine?
@@ -117,6 +121,8 @@ public final class GameSessionController: ObservableObject {
 
             Task {
                 _ = await engine.registerPlayer(id: hostId, displayName: playerName, isHost: true, isBot: false)
+                _ = await engine.handleCommand(.setPaceMode(mode: self.selectedPaceMode), from: hostId)
+                _ = await engine.handleCommand(.setNightModifier(modifier: self.selectedNightModifier), from: hostId)
                 if fillWithBotsImmediately {
                     let outcome = await engine.handleCommand(.startMatch(fillWithBots: true), from: hostId)
                     GameLogger.shared.info("NET", "一键开黑 startMatch accepted=\(outcome.accepted) msg=\(outcome.message ?? "ok")")
@@ -124,6 +130,7 @@ public final class GameSessionController: ObservableObject {
                 }
                 let snap = await engine.snapshot(for: hostId)
                 self.snapshot = snap
+                self.recordReplayIfNeeded(snap)
                 GameLogger.shared.info("NET", "初始快照已下发 phase=\(snap.phase.rawValue) players=\(snap.players.count)")
                 self.startHostLoop()
             }
@@ -206,12 +213,34 @@ public final class GameSessionController: ObservableObject {
                 if let msg = outcome.message {
                     self.showToast(msg)
                 }
-                self.snapshot = await engine.snapshot(for: hostId)
+                let snap = await engine.snapshot(for: hostId)
+                self.snapshot = snap
+                self.recordReplayIfNeeded(snap)
             }
         } else if let conn = clientConn {
             clientSeq += 1
             conn.send(ClientPacket(seq: clientSeq, command: command))
         }
+    }
+
+    public func attachNewspaperToArchive(path: String, matchId: String) {
+        archive.attachNewspaperPath(path, forMatchId: matchId)
+        PlayerArchiveStore.save(archive)
+    }
+
+    private func recordReplayIfNeeded(_ snap: GameSnapshot?) {
+        guard let snap, snap.phase == .replaySummary, let replay = snap.replay, let myId = localPlayerId else { return }
+        guard !archive.recordedMatchIDs.contains(replay.matchId) else { return }
+        let res = archive.recordMatch(replay: replay, localPlayerId: myId)
+        PlayerArchiveStore.save(archive)
+        var parts = ["+\(res.xpGained) XP"]
+        if !res.newlyUnlockedTitles.isEmpty {
+            parts.append("新称号：\(res.newlyUnlockedTitles.joined(separator: "、"))")
+        }
+        if !res.newlyCompletedBounties.isEmpty {
+            parts.append("达成悬赏：\(res.newlyCompletedBounties.joined(separator: "、"))")
+        }
+        lastArchiveRewardText = parts.joined(separator: " · ")
     }
 
     public func disconnect() {
@@ -227,6 +256,7 @@ public final class GameSessionController: ObservableObject {
         clientConn = nil
         localPlayerId = nil
         snapshot = nil
+        lastArchiveRewardText = nil
         mode = .disconnected
         hostingPort = 0
     }
@@ -256,6 +286,7 @@ public final class GameSessionController: ObservableObject {
             }
         case .snapshot(let snap):
             self.snapshot = snap
+            self.recordReplayIfNeeded(snap)
         case .toast(_, let msg):
             self.showToast(msg)
         case .error(let msg):
@@ -276,7 +307,9 @@ public final class GameSessionController: ObservableObject {
                 broadcastAccum += dt
                 if broadcastAccum >= 0.05 {
                     broadcastAccum = 0
-                    self.snapshot = await engine.snapshot(for: hostId)
+                    let hostSnap = await engine.snapshot(for: hostId)
+                    self.snapshot = hostSnap
+                    self.recordReplayIfNeeded(hostSnap)
                     if let server = self.hostServer, !self.remoteClientIDs.isEmpty {
                         for cid in self.remoteClientIDs {
                             let snap = await engine.snapshot(for: cid)

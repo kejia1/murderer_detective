@@ -92,6 +92,143 @@ public enum PlayerStatus: String, Codable, Sendable, Equatable {
     case dead
 }
 
+public enum MatchPaceMode: String, Codable, Sendable, CaseIterable, Equatable, Identifiable {
+    case blitz
+    case standard
+    case classic
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .blitz: return "3分钟快节奏"
+        case .standard: return "5分钟标准局"
+        case .classic: return "8分钟经典局"
+        }
+    }
+
+    public var introDurationSec: Double {
+        switch self {
+        case .blitz: return 12
+        case .standard: return 18
+        case .classic: return 35
+        }
+    }
+
+    public var freeRoamDurationSec: Double {
+        switch self {
+        case .blitz: return 180
+        case .standard: return 300
+        case .classic: return 480
+        }
+    }
+
+    public var roundtableDurationSec: Double {
+        switch self {
+        case .blitz: return 55
+        case .standard: return 65
+        case .classic: return 75
+        }
+    }
+
+    public var taskChannelDurationSec: Double {
+        switch self {
+        case .blitz: return 2.6
+        case .standard: return 3.2
+        case .classic: return 3.5
+        }
+    }
+}
+
+public enum MatchAct: String, Codable, Sendable, Equatable {
+    case act1Quiet
+    case act2Chaos
+    case act3Dawn
+
+    public var displayName: String {
+        switch self {
+        case .act1Quiet: return "第一幕 · 暗中准备"
+        case .act2Chaos: return "第二幕 · 雷暴乱斗"
+        case .act3Dawn: return "第三幕 · 黎明倒计时"
+        }
+    }
+}
+
+public enum NightModifier: String, Codable, Sendable, CaseIterable, Equatable, Identifiable {
+    case classic
+    case longBlackout
+    case allKnives
+    case doubleTrouble
+    case speedRush
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .classic: return "雨夜原味"
+        case .longBlackout: return "长夜雷暴"
+        case .allKnives: return "全员带刀"
+        case .doubleTrouble: return "双倍脏证"
+        case .speedRush: return "黎明急行"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .classic: return "标准规则，原汁原味推理与遮丑。"
+        case .longBlackout: return "停电频繁、闪电增多，凶手冷却缩短至16秒！"
+        case .allKnives: return "开局每人袖口多藏一把防身短刀，人人都能灭口！"
+        case .doubleTrouble: return "背刺盟友抢分暴涨至50分，案情更加混乱！"
+        case .speedRush: return "全员移速+20%、任务读条提速30%，节奏拉满！"
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .classic: return "🌧"
+        case .longBlackout: return "⚡️"
+        case .allKnives: return "🗡"
+        case .doubleTrouble: return "🎭"
+        case .speedRush: return "💨"
+        }
+    }
+}
+
+public enum BonusChallengeKind: String, Codable, Sendable, Equatable {
+    case snapPhoto
+    case proposePact
+    case betrayAlly
+    case plantItem
+    case blackmailSomeone
+    case surviveClean
+}
+
+public struct BonusChallengeDef: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let kind: BonusChallengeKind
+    public let title: String
+    public let description: String
+    public let rewardPoints: Int
+
+    public init(id: String, kind: BonusChallengeKind, title: String, description: String, rewardPoints: Int) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.description = description
+        self.rewardPoints = rewardPoints
+    }
+}
+
+public struct AllyBeacon: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let playerName: String
+    public let roomId: String
+    public let roomName: String
+    public let x: Double
+    public let y: Double
+    public let isPanicking: Bool
+}
+
 public struct PlayerStats: Codable, Sendable, Equatable {
     public var actionsCount: Int = 0
     public var plantsCount: Int = 0
@@ -100,9 +237,12 @@ public struct PlayerStats: Codable, Sendable, Equatable {
     public var searchesFailed: Int = 0
     public var searchesSucceeded: Int = 0
     public var blackmailsSent: Int = 0
+    public var photosSnapped: Int = 0
+    public var pactsProposed: Int = 0
     public var wasDetective: Bool = false
     public var wasWronglyJailed: Bool = false
     public var objectiveCompleted: Bool = false
+    public var bonusCompleted: Bool = false
     public var killsCount: Int = 0
     public var killedRealKiller: Bool = false
     public var betrayedAlly: Bool = false
@@ -134,6 +274,9 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
     public var lastFootprintPos: Point2D
     public var assignedObjective: SecretObjectiveDef?
     public var objectiveCompleted: Bool
+    public var bonusObjective: BonusChallengeDef?
+    public var bonusCompleted: Bool
+    public var silencedAgainstPlayerIds: Set<String>
     public var lastGhostHauntTime: Double
     public var lastKillTime: Double
     public var stats: PlayerStats
@@ -171,6 +314,9 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
         self.footprintColorHex = "#9E1B1B"
         self.lastFootprintPos = Point2D(x: x, y: y)
         self.objectiveCompleted = false
+        self.bonusObjective = nil
+        self.bonusCompleted = false
+        self.silencedAgainstPlayerIds = []
         self.lastGhostHauntTime = -999
         self.lastKillTime = -999
         self.stats = PlayerStats()
@@ -292,8 +438,37 @@ public struct BlackmailOffer: Codable, Sendable, Identifiable, Equatable {
     public let cardSummary: String
     public let demandText: String
     public let demandItemTransfer: Bool
+    public let demandSilence: Bool
     public var status: String // "pending", "accepted", "rejected"
     public let createdAt: Double
+
+    public init(
+        id: String,
+        cardId: String,
+        fromPlayerId: String,
+        fromPlayerName: String,
+        toPlayerId: String,
+        toPlayerName: String,
+        cardSummary: String,
+        demandText: String,
+        demandItemTransfer: Bool,
+        demandSilence: Bool = false,
+        status: String = "pending",
+        createdAt: Double
+    ) {
+        self.id = id
+        self.cardId = cardId
+        self.fromPlayerId = fromPlayerId
+        self.fromPlayerName = fromPlayerName
+        self.toPlayerId = toPlayerId
+        self.toPlayerName = toPlayerName
+        self.cardSummary = cardSummary
+        self.demandText = demandText
+        self.demandItemTransfer = demandItemTransfer
+        self.demandSilence = demandSilence
+        self.status = status
+        self.createdAt = createdAt
+    }
 }
 
 /// Secret "plastic alliance" pact between two players: mutual protection or dramatic courtroom betrayal!
@@ -345,6 +520,8 @@ public struct RoundtableState: Codable, Sendable, Equatable {
     public var objectedByPlayers: Set<String> // oral rebuttal once per round
     public var lastObjectionBanner: String?
     public var lastObjectionSeq: Int
+    public var betrayalBanner: String?
+    public var betrayalSeq: Int
     public var detectiveSearchUsed: Bool
     public var impeachVotes: Set<String>
     public var searchBannerText: String?
@@ -359,6 +536,8 @@ public struct RoundtableState: Codable, Sendable, Equatable {
         self.objectedByPlayers = []
         self.lastObjectionBanner = nil
         self.lastObjectionSeq = 0
+        self.betrayalBanner = nil
+        self.betrayalSeq = 0
         self.detectiveSearchUsed = false
         self.impeachVotes = []
         self.searchBannerText = nil
@@ -394,6 +573,9 @@ public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
     public let score: Int
     public let assignedObjective: SecretObjectiveDef? // only sent to self (or replaySummary)
     public let objectiveCompleted: Bool
+    public let bonusObjective: BonusChallengeDef?
+    public let bonusCompleted: Bool
+    public let silencedAgainstPlayerIds: [String]
     /// What a witness can see while this person is in the middle of their errand. Nil off-screen and for yourself.
     public let visibleAct: String?
     public let carriedItemIds: [String]
@@ -417,6 +599,35 @@ public struct PoliceChargeRecord: Codable, Sendable, Identifiable, Equatable {
     public let arrested: Bool
     public let verdictTitle: String   // e.g. "顺带铐走！", "清白脱身！", "凶杀主犯！", "完美脱身！"
     public let charges: [String]      // specific incriminating reasons caught by police
+    public let personalScore: Int
+    public let personalVictory: Bool
+    public let bonusCompleted: Bool
+
+    public init(
+        id: String,
+        playerId: String,
+        playerName: String,
+        roleName: String,
+        isKiller: Bool,
+        arrested: Bool,
+        verdictTitle: String,
+        charges: [String],
+        personalScore: Int = 0,
+        personalVictory: Bool = false,
+        bonusCompleted: Bool = false
+    ) {
+        self.id = id
+        self.playerId = playerId
+        self.playerName = playerName
+        self.roleName = roleName
+        self.isKiller = isKiller
+        self.arrested = arrested
+        self.verdictTitle = verdictTitle
+        self.charges = charges
+        self.personalScore = personalScore
+        self.personalVictory = personalVictory
+        self.bonusCompleted = bonusCompleted
+    }
 }
 
 public struct TitleAward: Codable, Sendable, Identifiable, Equatable {
@@ -453,9 +664,12 @@ public struct ReplayHighlight: Codable, Sendable, Identifiable, Equatable {
 }
 
 public struct ReplayLog: Codable, Sendable, Equatable {
+    public let matchId: String
     public let scenarioId: String
     public let scenarioTitle: String
     public let durationSec: Double
+    public let paceMode: MatchPaceMode
+    public let nightModifier: NightModifier
     public let ending: EndingDef
     public let killerPlayerIds: [String]
     public let titles: [TitleAward]
@@ -463,6 +677,7 @@ public struct ReplayLog: Codable, Sendable, Equatable {
     public let policeCharges: [PoliceChargeRecord]
     public let frames: [ReplayFrame]
     public let highlights: [ReplayHighlight]
+    public let betrayalCount: Int
 }
 
 public struct ObjectiveGuidance: Codable, Sendable, Equatable {
@@ -491,6 +706,9 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let seq: Int
     public let scenarioId: String
     public let phase: MatchPhase
+    public let paceMode: MatchPaceMode
+    public let currentAct: MatchAct
+    public let nightModifier: NightModifier
     public let matchTime: Double
     public let displayedClockTime: Double // affected by clock tampering
     public let remainingPhaseTime: Double
@@ -504,6 +722,7 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let doors: [DoorState]
     public let decals: [DecalRecord]
     public let silhouettes: [SilhouetteBlip]
+    public let allyBeacons: [AllyBeacon]
     public let roundtable: RoundtableState?
     public let privateMessages: [BlackmailNote]
     public let leverageCards: [LeverageCard]
@@ -520,6 +739,8 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
 
 public enum GameCommand: Codable, Sendable, Equatable {
     case join(displayName: String)
+    case setPaceMode(mode: MatchPaceMode)
+    case setNightModifier(modifier: NightModifier?)
     case startMatch(fillWithBots: Bool)
     case voteDetective(targetPlayerId: String)
     case move(dx: Double, dy: Double)
@@ -546,6 +767,7 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case ringBell
     case sendBlackmail(targetPlayerId: String, message: String)
     case demandWithLeverage(cardId: String, demandText: String, demandItemTransfer: Bool)
+    case demandSilenceWithLeverage(cardId: String, demandText: String)
     case respondBlackmailOffer(offerId: String, accept: Bool)
     case tearLeverageCard(cardId: String)
     case presentLeverageCard(cardId: String, slogan: String)

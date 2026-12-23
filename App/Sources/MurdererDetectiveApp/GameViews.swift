@@ -125,6 +125,23 @@ struct IntroElectionView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 40)
 
+                HStack(spacing: 8) {
+                    Text(snapshot.paceMode.displayName)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.28))
+                        .foregroundColor(.cyan)
+                        .cornerRadius(5)
+                    Text("\(snapshot.nightModifier.icon) \(snapshot.nightModifier.title)：\(snapshot.nightModifier.summary)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.22))
+                        .foregroundColor(.orange)
+                        .cornerRadius(5)
+                }
+
                 // Prominent Secret Identity & Blackmail Task Deal Card!
                 if let me {
                     secretDealCard(me: me)
@@ -229,6 +246,12 @@ struct IntroElectionView: View {
                     }
                 }
 
+                if let bonus = me.bonusObjective {
+                    Text("🌟 动态悬赏（+\(bonus.rewardPoints)分）：\(bonus.title) — \(bonus.description)")
+                        .font(.caption2.bold())
+                        .foregroundColor(.mint)
+                }
+
                 if isKiller {
                     Text("💡 建议：抢下「主查侦探」徽章！一边带节奏搜查别人，一边偷偷擦血、把凶器塞进替罪羊包里。")
                         .font(.caption2.bold())
@@ -257,6 +280,7 @@ struct GameContainerView: View {
     @State private var leverageDemandCard: LeverageCard?
     @State private var leverageDemandText: String = "交出一件随身物品，我当场撕掉这张把柄卡！"
     @State private var leverageDemandItemTransfer: Bool = true
+    @State private var leverageDemandSilence: Bool = false
     @State private var showLogPanel: Bool = false
     @State private var logLines: [String] = []
     @State private var hadLastBreath: Bool = false
@@ -289,6 +313,22 @@ struct GameContainerView: View {
                 Text(scenario.title)
                     .font(.system(.headline, design: .monospaced))
                     .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.45))
+
+                Text(snapshot.currentAct.displayName)
+                    .font(.system(.caption, design: .monospaced).bold())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(snapshot.currentAct == .act3Dawn ? Color.red.opacity(0.42) : (snapshot.currentAct == .act2Chaos ? Color.orange.opacity(0.32) : Color.white.opacity(0.10)))
+                    .foregroundColor(snapshot.currentAct == .act3Dawn ? .yellow : .white)
+                    .cornerRadius(5)
+
+                Text("\(snapshot.nightModifier.icon) \(snapshot.nightModifier.title)")
+                    .font(.system(.caption2, design: .monospaced).bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.22))
+                    .foregroundColor(.orange)
+                    .cornerRadius(5)
 
                 Text("⏱ 剩余 \(Int(snapshot.remainingPhaseTime))s")
                     .font(.system(.callout, design: .monospaced).bold())
@@ -437,6 +477,18 @@ struct GameContainerView: View {
                                     }
                                 }
                             }
+                            if let bonus = me.bonusObjective {
+                                GroupBox("🌟 本局动态悬赏") {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("\(me.bonusCompleted ? "✅" : "🎯") \(bonus.title) (+\(bonus.rewardPoints)分)")
+                                            .font(.caption.bold())
+                                            .foregroundColor(me.bonusCompleted ? .green : .mint)
+                                        Text(bonus.description)
+                                            .font(.caption2)
+                                            .foregroundColor(.gray)
+                                    }
+                                }
+                            }
                         }
 
                         if let tip = snapshot.killerSecretTip {
@@ -479,7 +531,7 @@ struct GameContainerView: View {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text("\(offer.fromPlayerName) 抓住你：\(offer.cardSummary)")
                                                 .font(.caption2.bold()).foregroundColor(.red)
-                                            Text("要求：\(offer.demandText)\(offer.demandItemTransfer ? "（将交出1件物品）" : "")")
+                                            Text("要求：\(offer.demandText)\(offer.demandSilence ? "（🤐 封口禁票：接受后本局不准投对方）" : (offer.demandItemTransfer ? "（将交出1件物品）" : ""))")
                                                 .font(.caption2).foregroundColor(.yellow)
                                             HStack(spacing: 6) {
                                                 Button("接受并让对方撕卡") {
@@ -552,12 +604,24 @@ struct GameContainerView: View {
                             }
                         }
 
+                        if !snapshot.allyBeacons.isEmpty {
+                            GroupBox("📡 盟友雷达（无视黑雾）") {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(snapshot.allyBeacons) { beacon in
+                                        Text("• \(beacon.playerName) · \(beacon.roomName)\(beacon.isPanicking ? " ⚠️ 心慌!" : "")")
+                                            .font(.caption2.bold())
+                                            .foregroundColor(beacon.isPanicking ? .orange : .mint)
+                                    }
+                                }
+                            }
+                        }
+
                         let activePacts = snapshot.secretPacts.filter { $0.status == "active" }
                         if !activePacts.isEmpty {
                             GroupBox("🤝 生效中的塑料同盟") {
                                 ForEach(activePacts) { pact in
                                     let ally = (pact.proposerId == session.localPlayerId) ? pact.targetName : pact.proposerName
-                                    Text("• 盟友：\(ally)（圆桌投他=当场背刺！）")
+                                    Text("• 盟友：\(ally)（圆桌投他=当场背刺抢分！）")
                                         .font(.caption2.bold()).foregroundColor(.cyan)
                                 }
                             }
@@ -682,11 +746,27 @@ struct GameContainerView: View {
                 TextField("写下封口条件", text: $leverageDemandText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 360)
-                Toggle("同时索取对方身上 1 件物品（接受即自动转移并撕卡）", isOn: $leverageDemandItemTransfer)
-                    .font(.caption)
+                Picker("勒索模式", selection: $leverageDemandSilence) {
+                    Text("🎁 索取 1 件物品").tag(false)
+                    Text("🤐 封口禁票（本局禁止投我）").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 360)
+                if !leverageDemandSilence {
+                    Toggle("同时索取对方身上 1 件物品（接受即自动转移并撕卡）", isOn: $leverageDemandItemTransfer)
+                        .font(.caption)
+                } else {
+                    Text("对方接受后将当场撕卡，但本局圆桌投票将被封口、禁止投票抓你！")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
                 HStack {
-                    Button("发起勒索") {
-                        session.send(.demandWithLeverage(cardId: card.id, demandText: leverageDemandText, demandItemTransfer: leverageDemandItemTransfer))
+                    Button(leverageDemandSilence ? "发起封口禁票" : "发起勒索") {
+                        if leverageDemandSilence {
+                            session.send(.demandSilenceWithLeverage(cardId: card.id, demandText: leverageDemandText.isEmpty ? "收下照片，本局开庭不准投我！" : leverageDemandText))
+                        } else {
+                            session.send(.demandWithLeverage(cardId: card.id, demandText: leverageDemandText, demandItemTransfer: leverageDemandItemTransfer))
+                        }
                         leverageDemandCard = nil
                     }
                     .buttonStyle(.borderedProminent).tint(.pink)
@@ -924,6 +1004,8 @@ struct RoundtableView: View {
     @State private var slamShake: CGFloat = 0
     @State private var lastSeenObjectionSeq: Int = 0
     @State private var showObjectionFlash: Bool = false
+    @State private var lastSeenBetrayalSeq: Int = 0
+    @State private var showBetrayalFlash: Bool = false
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -1006,6 +1088,17 @@ struct RoundtableView: View {
                     .frame(maxWidth: .infinity)
                     .background(Color(red: 0.65, green: 0.12, blue: 0.10).opacity(0.92))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.yellow, lineWidth: 2))
+                    .cornerRadius(6)
+            }
+
+            if let betrayalBanner = snapshot.roundtable?.betrayalBanner {
+                Text(betrayalBanner)
+                    .font(.system(.callout, design: .monospaced).bold())
+                    .foregroundColor(.white)
+                    .padding(8)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(red: 0.52, green: 0.05, blue: 0.25).opacity(0.95))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.pink, lineWidth: 2))
                     .cornerRadius(6)
             }
 
@@ -1207,6 +1300,22 @@ struct RoundtableView: View {
                     .rotationEffect(.degrees(-6))
                     .shadow(color: .black.opacity(0.8), radius: 18)
                     .transition(.scale.combined(with: .opacity))
+            } else if showBetrayalFlash {
+                VStack(spacing: 6) {
+                    Text("💔 背刺！！")
+                        .font(.system(size: 54, weight: .black, design: .monospaced))
+                        .foregroundColor(.white)
+                    Text(snapshot.roundtable?.betrayalBanner ?? "塑料同盟当场反目！")
+                        .font(.system(.callout, design: .monospaced).bold())
+                        .foregroundColor(.yellow)
+                }
+                .padding(.horizontal, 34)
+                .padding(.vertical, 18)
+                .background(Color(red: 0.58, green: 0.04, blue: 0.24).opacity(0.96))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.pink, lineWidth: 5))
+                .rotationEffect(.degrees(4))
+                .shadow(color: .black.opacity(0.85), radius: 22)
+                .transition(.scale.combined(with: .opacity))
             }
         }
         .onChange(of: snapshot.roundtable?.lastObjectionSeq ?? 0) { _, newSeq in
@@ -1221,6 +1330,21 @@ struct RoundtableView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) {
                     withAnimation(.easeOut(duration: 0.25)) { showObjectionFlash = false }
+                }
+            }
+        }
+        .onChange(of: snapshot.roundtable?.betrayalSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenBetrayalSeq {
+                lastSeenBetrayalSeq = newSeq
+                SoundManager.shared.play(.betrayalSting, volume: 0.92)
+                withAnimation(.spring(response: 0.14, dampingFraction: 0.28)) {
+                    showBetrayalFlash = true
+                    slamShake = -18
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = 14 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) {
+                    withAnimation(.easeOut(duration: 0.3)) { showBetrayalFlash = false }
                 }
             }
         }
@@ -1300,18 +1424,20 @@ struct RoundtableView: View {
                 .tint(barTint)
 
             if p.status == .alive && me?.status == .alive {
+                let isSilencedTarget = me?.silencedAgainstPlayerIds.contains(p.id) == true
                 HStack(spacing: 6) {
                     Button(isTargeted ? "已锁定" : "选为目标") {
                         selectedSuspectId = p.id
                     }
                     .font(.caption2)
                     .buttonStyle(.bordered)
-                    Button("投票抓人") {
+                    Button(isSilencedTarget ? "🤐 已封口" : "投票抓人") {
                         session.send(.castVote(targetPlayerId: p.id))
                     }
                     .font(.caption2)
                     .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .tint(isSilencedTarget ? .gray : .red)
+                    .disabled(isSilencedTarget)
                 }
             }
         }
@@ -1353,18 +1479,45 @@ struct ReplaySummaryView: View {
             VStack(spacing: 14) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("🎬 结局：【\(replay.ending.title)】")
-                            .font(.system(.title, design: .monospaced).bold())
-                            .foregroundColor(.yellow)
+                        HStack(spacing: 8) {
+                            Text("🎬 结局：【\(replay.ending.title)】")
+                                .font(.system(.title, design: .monospaced).bold())
+                                .foregroundColor(.yellow)
+                            Text(replay.paceMode.displayName)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.28))
+                                .foregroundColor(.cyan)
+                                .cornerRadius(4)
+                            Text("\(replay.nightModifier.icon) \(replay.nightModifier.title)")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.25))
+                                .foregroundColor(.orange)
+                                .cornerRadius(4)
+                        }
                         Text(replay.ending.description)
                             .font(.callout)
                             .foregroundColor(.white.opacity(0.88))
+                        if let reward = session.lastArchiveRewardText {
+                            Text("🗂 档案室结算：\(reward)")
+                                .font(.caption.bold())
+                                .foregroundColor(.mint)
+                        }
                     }
                     Spacer()
                     Button {
                         let logo = Bundle.main.resourceURL.flatMap { NSImage(contentsOf: $0.appendingPathComponent("logo.png")) }
-                        newspaperImage = NewspaperGenerator.renderFrontPage(replay: replay, scenario: scenario, logoImage: logo)
-                        savedNewspaperURL = nil
+                        let rendered = NewspaperGenerator.renderFrontPage(replay: replay, scenario: scenario, logoImage: logo)
+                        newspaperImage = rendered
+                        if let archivedURL = try? NewspaperGenerator.savePNGToArchive(image: rendered, matchId: replay.matchId) {
+                            savedNewspaperURL = archivedURL
+                            session.attachNewspaperToArchive(path: archivedURL.path, matchId: replay.matchId)
+                        } else {
+                            savedNewspaperURL = nil
+                        }
                         showNewspaperSheet = true
                     } label: {
                         Label("生成复古报纸头版", systemImage: "newspaper.fill")
@@ -1430,9 +1583,12 @@ struct ReplaySummaryView: View {
                                                 Text("\(rec.playerName)（\(rec.roleName)）")
                                                     .font(.caption2.bold())
                                                 Spacer()
+                                                Text("\(rec.personalScore)分")
+                                                    .font(.caption2.bold())
+                                                    .foregroundColor(.yellow)
                                                 Text(rec.verdictTitle)
                                                     .font(.caption2.bold())
-                                                    .foregroundColor(rec.arrested ? .red : .green)
+                                                    .foregroundColor(rec.personalVictory ? .green : (rec.arrested ? .red : .orange))
                                             }
                                             ForEach(rec.charges, id: \.self) { ch in
                                                 Text("• \(ch)")

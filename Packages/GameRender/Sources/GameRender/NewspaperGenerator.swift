@@ -60,7 +60,8 @@ public enum NewspaperGenerator {
         }
 
         // Masthead
-        drawText("1928年深秋 · 号外特刊", x: 56, topY: 54, w: 260, h: 24, font: NSFont.monospacedSystemFont(ofSize: 13, weight: .bold), color: inkMuted)
+        let modBadge = replay.nightModifier == .classic ? "雨夜原味" : "\(replay.nightModifier.icon) \(replay.nightModifier.title)"
+        drawText("号外特刊 · \(replay.paceMode.displayName) · \(modBadge)", x: 56, topY: 54, w: 420, h: 24, font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .bold), color: inkMuted)
         drawText("《凶手查案》官方剪报 · 售价 2 铜板", x: width - 356, topY: 54, w: 300, h: 24, font: NSFont.monospacedSystemFont(ofSize: 13, weight: .bold), color: inkMuted, align: .right)
         drawRule(topY: 82, thickness: 2)
 
@@ -104,7 +105,7 @@ public enum NewspaperGenerator {
             strokePath.lineWidth = 1
             strokePath.stroke()
 
-            drawText("\(rec.playerName)（\(rec.roleName)）— \(rec.verdictTitle)", x: 66, topY: leftY + 8, w: midX - 96, h: 22, font: NSFont.systemFont(ofSize: 13.5, weight: .bold), color: boxColor)
+            drawText("\(rec.playerName)（\(rec.roleName)）— \(rec.verdictTitle) · \(rec.personalScore)分", x: 66, topY: leftY + 8, w: midX - 96, h: 22, font: NSFont.systemFont(ofSize: 12.5, weight: .bold), color: boxColor)
             let reason = rec.charges.prefix(2).joined(separator: "；")
             drawText(reason, x: 66, topY: leftY + 32, w: midX - 96, h: 34, font: NSFont.systemFont(ofSize: 11.5, weight: .regular), color: inkMuted)
             leftY += 76
@@ -167,11 +168,7 @@ public enum NewspaperGenerator {
     }
 
     public static func savePNGToDesktop(image: NSImage, scenarioId: String) throws -> URL {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else {
-            throw NSError(domain: "NewspaperGenerator", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法生成 PNG 图像数据"])
-        }
+        let png = try encodePNG(image)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         let stamp = formatter.string(from: Date())
@@ -182,16 +179,35 @@ public enum NewspaperGenerator {
         return url
     }
 
+    public static func savePNGToArchive(image: NSImage, matchId: String) throws -> URL {
+        let png = try encodePNG(image)
+        let dir = PlayerArchiveStore.newspapersDirectoryURL()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeId = matchId.replacingOccurrences(of: "/", with: "_")
+        let url = dir.appendingPathComponent("newspaper_\(safeId).png")
+        try png.write(to: url, options: .atomic)
+        return url
+    }
+
+    private static func encodePNG(_ image: NSImage) throws -> Data {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(domain: "NewspaperGenerator", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法生成 PNG 图像数据"])
+        }
+        return png
+    }
+
     private static func buildHeadline(replay: ReplayLog) -> String {
         let killerSlain = replay.policeCharges.contains { $0.isKiller && $0.verdictTitle.contains("黑吃黑") }
-        let betrayed = replay.titles.contains { $0.id == "betrayal_master" }
+        let betrayed = replay.betrayalCount > 0 || replay.titles.contains { $0.id == "betrayal_master" }
         let clown = replay.titles.contains { $0.id == "friendly_fire" }
         let arrestedCount = replay.policeCharges.filter(\.arrested).count
 
         if killerSlain {
             return "惊！\(replay.scenarioTitle)黑吃黑！\n真凶竟遭宾客当场手刃！"
         } else if betrayed {
-            return "塑料同盟当场反目背刺！\n\(arrestedCount)名宾客清晨齐刷刷戴铐！"
+            return "塑料同盟当场反目背刺 \(max(1, replay.betrayalCount)) 次！\n\(arrestedCount)名宾客清晨齐刷刷戴铐！"
         } else if clown {
             return "侦探搜身翻车沦为小丑！\n\(replay.scenarioTitle)陷入离奇罗生门！"
         } else if arrestedCount >= 4 {

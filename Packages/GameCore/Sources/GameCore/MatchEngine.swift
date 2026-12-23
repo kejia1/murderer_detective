@@ -17,7 +17,15 @@ public actor MatchEngine {
 
     private var seq: Int = 0
     private var phase: MatchPhase = .lobby
+    private var paceMode: MatchPaceMode = .classic
+    private var configuredModifier: NightModifier? = nil
+    private var nightModifier: NightModifier = .classic
+    private var currentAct: MatchAct = .act1Quiet
+    private var currentMatchId: String = UUID().uuidString
+    private var betrayalCount: Int = 0
     private var matchTime: Double = 0
+    private var freeRoamStartTime: Double = 0
+    private var freeRoamDurationSec: Double = 480
     private var phaseTimer: Double = 0
     private var clockOffsetSec: Double = 0
     private var isBlackout: Bool = false
@@ -64,6 +72,15 @@ public actor MatchEngine {
         var targetY: Double
     }
 
+    private let bonusPool: [BonusChallengeDef] = [
+        BonusChallengeDef(id: "b_photo", kind: .snapPhoto, title: "走廊狗仔", description: "用 [C] 拍立得成功抓拍任意1名宾客。", rewardPoints: 35),
+        BonusChallengeDef(id: "b_pact", kind: .proposePact, title: "塑料交心", description: "向任意1名宾客发起封口血契。", rewardPoints: 35),
+        BonusChallengeDef(id: "b_betray", kind: .betrayAlly, title: "反手背刺", description: "在圆桌亲手把自己的盟友投进地下室（抢分！）。", rewardPoints: 60),
+        BonusChallengeDef(id: "b_plant", kind: .plantItem, title: "无痕栽赃", description: "把任意物品塞进容器或别人口袋一次。", rewardPoints: 40),
+        BonusChallengeDef(id: "b_blackmail", kind: .blackmailSomeone, title: "精准敲诈", description: "发出任意1次私密勒索或把柄封口交易。", rewardPoints: 40),
+        BonusChallengeDef(id: "b_clean", kind: .surviveClean, title: "滴水不漏", description: "完成主任务且天亮时不被警方带走。", rewardPoints: 50)
+    ]
+
     private var botNamesPool = ["老王", "小美", "阿杰", "林琳", "老陈", "阿凯"]
     private let interactRange: Double = 86.0
     private let moveSpeed: Double = 175.0
@@ -84,6 +101,8 @@ public actor MatchEngine {
     // MARK: - Public Queries
 
     public func currentPhase() -> MatchPhase { phase }
+    public func currentPaceMode() -> MatchPaceMode { paceMode }
+    public func currentNightModifier() -> NightModifier { nightModifier }
     public func currentScenario() -> ScenarioPack { scenario }
     public func allPlayerIDs() -> [String] { playerOrder }
     public func playerState(id: String) -> PlayerState? { players[id] }
@@ -163,6 +182,17 @@ public actor MatchEngine {
         case .join(let name):
             let ok = registerPlayer(id: playerId, displayName: name, isHost: playerOrder.isEmpty)
             return CommandOutcome(accepted: ok, message: ok ? "已加入" : "房间已满或对局已开始")
+
+        case .setPaceMode(let mode):
+            guard phase == .lobby else { return CommandOutcome(accepted: false, message: "对局中无法切换节奏") }
+            paceMode = mode
+            return CommandOutcome(accepted: true, message: "已切换节奏：\(mode.displayName)")
+
+        case .setNightModifier(let modifier):
+            guard phase == .lobby else { return CommandOutcome(accepted: false, message: "对局中无法切换词条") }
+            configuredModifier = modifier
+            let desc = modifier.map { "\($0.icon) \($0.title)" } ?? "🎲 每局随机词条"
+            return CommandOutcome(accepted: true, message: "已设置变异夜：\(desc)")
 
         case .startMatch(let fillWithBots):
             return startMatch(requestedBy: playerId, fillWithBots: fillWithBots)
@@ -248,7 +278,10 @@ public actor MatchEngine {
             return handleBlackmail(playerId: playerId, targetId: targetId, message: message)
 
         case .demandWithLeverage(let cardId, let demandText, let demandItemTransfer):
-            return handleDemandWithLeverage(playerId: playerId, cardId: cardId, demandText: demandText, demandItemTransfer: demandItemTransfer)
+            return handleDemandWithLeverage(playerId: playerId, cardId: cardId, demandText: demandText, demandItemTransfer: demandItemTransfer, demandSilence: false)
+
+        case .demandSilenceWithLeverage(let cardId, let demandText):
+            return handleDemandWithLeverage(playerId: playerId, cardId: cardId, demandText: demandText, demandItemTransfer: false, demandSilence: true)
 
         case .respondBlackmailOffer(let offerId, let accept):
             return handleRespondBlackmailOffer(playerId: playerId, offerId: offerId, accept: accept)
@@ -355,6 +388,7 @@ public actor MatchEngine {
             }
 
         case .freeRoam:
+            updateCurrentActAndTwist()
             checkScheduledEvents()
             if phaseTimer <= 0 {
                 announce("警笛声响起！天亮前只剩最后一次圆桌庭审！")
@@ -437,6 +471,9 @@ public actor MatchEngine {
                     score: p.score,
                     assignedObjective: (isSelf || phase == .replaySummary) ? p.assignedObjective : nil,
                     objectiveCompleted: p.objectiveCompleted,
+                    bonusObjective: (isSelf || phase == .replaySummary) ? p.bonusObjective : nil,
+                    bonusCompleted: p.bonusCompleted,
+                    silencedAgainstPlayerIds: (isSelf || phase == .replaySummary || phase == .roundtable) ? Array(p.silencedAgainstPlayerIds).sorted() : [],
                     visibleAct: isSelf ? nil : witnessedAct(for: p),
                     carriedItemIds: (isSelf || phase == .replaySummary || (roundtable != nil && items.values.contains { $0.location == .player(playerId: pid) && $0.isEvidenceRevealed })) ? carried : []
                 ))
@@ -463,6 +500,9 @@ public actor MatchEngine {
                     score: 0,
                     assignedObjective: nil,
                     objectiveCompleted: false,
+                    bonusObjective: nil,
+                    bonusCompleted: false,
+                    silencedAgainstPlayerIds: [],
                     visibleAct: nil,
                     carriedItemIds: []
                 ))
@@ -495,10 +535,25 @@ public actor MatchEngine {
         }
         let myOffers = blackmailOffers.filter { $0.fromPlayerId == recipientId || $0.toPlayerId == recipientId }
         let myPacts = secretPacts.filter { $0.proposerId == recipientId || $0.targetId == recipientId || phase == .replaySummary }
+        let myAllyBeacons: [AllyBeacon] = myPacts.compactMap { pact -> AllyBeacon? in
+            guard pact.status == "active" else { return nil }
+            let allyId = (pact.proposerId == recipientId) ? pact.targetId : pact.proposerId
+            guard allyId != recipientId, let ally = players[allyId], ally.status == .alive else { return nil }
+            let roomName = scenario.map.rooms.first(where: { $0.id == ally.roomId })?.name ?? ally.roomId
+            return AllyBeacon(
+                id: ally.id,
+                playerName: ally.displayName,
+                roomId: ally.roomId,
+                roomName: roomName,
+                x: ally.x,
+                y: ally.y,
+                isPanicking: activeTaskSessions[ally.id]?.isPausedByWitness == true
+            )
+        }
         let myLastBreath = lastBreathSessions[recipientId].flatMap { $0.expiresAt > matchTime ? $0 : nil }
 
         let killerTip: String? = (recipient?.isKiller == true)
-            ? "你是真凶！擦掉书房血迹，把「银柄拆信刀」塞进别人包里或房间，带节奏投出替罪羊！"
+            ? "你是真凶！擦血、偷塞凶器、拉闸黑灯行凶——别忘了也可以拉个盟友再反手背刺！"
             : nil
 
         let myGuidance: ObjectiveGuidance? = (phase == .freeRoam && recipient?.status == .alive) ? resolveGuidance(for: recipientId) : nil
@@ -527,6 +582,9 @@ public actor MatchEngine {
             seq: seq,
             scenarioId: scenario.id,
             phase: phase,
+            paceMode: paceMode,
+            currentAct: currentAct,
+            nightModifier: nightModifier,
             matchTime: matchTime,
             displayedClockTime: matchTime + clockOffsetSec,
             remainingPhaseTime: remTime,
@@ -540,6 +598,7 @@ public actor MatchEngine {
             doors: scenario.map.doors.compactMap { doors[$0.id] },
             decals: visibleDecals,
             silhouettes: silhouettes,
+            allyBeacons: myAllyBeacons,
             roundtable: roundtable,
             privateMessages: myNotes,
             leverageCards: myLeverageCards,
@@ -614,7 +673,10 @@ public actor MatchEngine {
 
     private func resetToLobby() -> CommandOutcome {
         phase = .lobby
+        currentAct = .act1Quiet
+        betrayalCount = 0
         matchTime = 0
+        freeRoamStartTime = 0
         phaseTimer = 0
         clockOffsetSec = 0
         isBlackout = false
@@ -655,6 +717,9 @@ public actor MatchEngine {
             p.stains = Set(role.startingStains)
             p.hidingInContainerId = nil
             p.objectiveCompleted = false
+            p.bonusObjective = nil
+            p.bonusCompleted = false
+            p.silencedAgainstPlayerIds = []
             p.score = 0
             p.stats = PlayerStats()
             kept[pid] = p
@@ -685,7 +750,12 @@ public actor MatchEngine {
         }
 
         resetWorldEntities()
+        currentMatchId = UUID().uuidString
+        nightModifier = configuredModifier ?? (paceMode == .classic ? .classic : (NightModifier.allCases.randomElement() ?? .classic))
+        currentAct = .act1Quiet
+        betrayalCount = 0
         matchTime = 0
+        freeRoamStartTime = 0
         clockOffsetSec = 0
         isBlackout = false
         isLightningFlash = false
@@ -707,6 +777,7 @@ public actor MatchEngine {
 
         // Each person plays one character: that character's own errand, starting in that character's room.
         let shuffledRoles = scenario.meta.roles.shuffled()
+        let shuffledBonuses = bonusPool.shuffled()
         for (idx, pid) in playerOrder.enumerated() {
             guard var p = players[pid] else { continue }
             let role = shuffledRoles[idx % shuffledRoles.count]
@@ -722,6 +793,9 @@ public actor MatchEngine {
             p.hidingInContainerId = nil
             p.assignedObjective = role.secretObjective
             p.objectiveCompleted = false
+            p.bonusObjective = shuffledBonuses[idx % shuffledBonuses.count]
+            p.bonusCompleted = false
+            p.silencedAgainstPlayerIds = []
             p.footprintCharge = 0
             p.score = 0
             p.stats = PlayerStats()
@@ -739,6 +813,24 @@ public actor MatchEngine {
             }
         }
 
+        // Modifier: All Knives — every player gets a concealed dagger!
+        if nightModifier == .allKnives {
+            for pid in playerOrder {
+                let knifeId = "modifier_knife_\(pid)"
+                items[knifeId] = EvidenceItem(
+                    id: knifeId,
+                    name: "袖口防身短刀",
+                    description: "「全员带刀」变异夜发放：任何人都可以按 [K] 绝境灭口！",
+                    kind: "weapon",
+                    location: .player(playerId: pid),
+                    tags: ["sharp", "incriminating"],
+                    trueOwnerId: players[pid]?.roleId,
+                    lastTouchedBy: pid,
+                    colorHex: "#D0D7DE"
+                )
+            }
+        }
+
         // Assign Killer(s) randomly & give them subtle bloodSleeve stain initially!
         let killerIDs = Array(playerOrder.shuffled().prefix(scenario.meta.killerCount))
         for kid in killerIDs {
@@ -752,9 +844,10 @@ public actor MatchEngine {
         }
 
         phase = .introElectDetective
-        phaseTimer = scenario.meta.introDurationSec
-        announce("雷声炸响！维克多倒在书房血泊中！请先投票推举一名「主查侦探」！")
-        pushFeed("第一幕开始：请大家投票推举主查侦探。")
+        phaseTimer = (paceMode == .classic) ? scenario.meta.introDurationSec : paceMode.introDurationSec
+        let modBanner = nightModifier == .classic ? "" : " · 本局变异夜：\(nightModifier.icon) \(nightModifier.title)"
+        announce("雷声炸响！\(scenario.meta.victim.name)倒在血泊中！请推举「主查侦探」\(modBanner)")
+        pushFeed("第一幕开始（\(paceMode.displayName)\(modBanner)）：请推举主查侦探。")
         recordReplayFrame()
         return CommandOutcome(accepted: true)
     }
@@ -788,9 +881,12 @@ public actor MatchEngine {
             }
         }
         phase = .freeRoam
-        phaseTimer = scenario.meta.matchDurationSec
+        freeRoamStartTime = matchTime
+        freeRoamDurationSec = (paceMode == .classic) ? scenario.meta.matchDurationSec : paceMode.freeRoamDurationSec
+        phaseTimer = freeRoamDurationSec
+        currentAct = .act1Quiet
         let name = players[chosen]?.displayName ?? "神秘人"
-        announce("「\(name)」接过了铜徽章成为主查侦探！自由调查开始！")
+        announce("「\(name)」接过铜徽章成为主查侦探！\(currentAct.displayName) 开始！")
         pushFeed("\(name) 当选为主查侦探（拥有强行搜身权）。")
     }
 
@@ -809,7 +905,8 @@ public actor MatchEngine {
         guard len > 0.001 else { return CommandOutcome(accepted: true) }
         let nx = dx / max(1.0, len)
         let ny = dy / max(1.0, len)
-        let stepDist = moveSpeed * 0.05 // 20 Hz step
+        let speedMultiplier = (nightModifier == .speedRush) ? 1.2 : 1.0
+        let stepDist = moveSpeed * speedMultiplier * 0.05 // 20 Hz step
         let targetX = clamp(p.x + nx * stepDist, min: 36, max: scenario.map.worldWidth - 36)
         let targetY = clamp(p.y + ny * stepDist, min: 36, max: scenario.map.worldHeight - 36)
         return applyPlayerPosition(&p, newX: targetX, newY: targetY, facingAngle: atan2(ny, nx))
@@ -991,6 +1088,7 @@ public actor MatchEngine {
         recordHighlight(kind: "plant", actor: p.displayName, target: c.name, item: item.name, x: c.x, y: c.y)
         checkObjectiveCompletion(for: playerId, action: .stashItemInContainer, itemId: itemId, containerId: containerId)
         checkObjectiveCompletion(for: playerId, action: .plantItemElsewhere, itemId: itemId, containerId: containerId)
+        completeBonusIfMatching(for: playerId, kind: .plantItem)
         return CommandOutcome(accepted: true, message: "已把「\(item.name)」塞进\(c.name)")
     }
 
@@ -1034,6 +1132,7 @@ public actor MatchEngine {
         bumpPlant(playerId)
         recordHighlight(kind: "plant", actor: actor.displayName, target: "\(target.displayName)的口袋", item: item.name, x: target.x, y: target.y)
         checkObjectiveCompletion(for: playerId, action: .plantItemElsewhere, itemId: itemId)
+        completeBonusIfMatching(for: playerId, kind: .plantItem)
         return CommandOutcome(accepted: true, message: "已悄悄把「\(item.name)」塞进\(target.displayName)的口袋！")
     }
 
@@ -1452,18 +1551,21 @@ public actor MatchEngine {
             }
         }
 
+        let baseDuration = (paceMode == .classic) ? taskChannelDurationSec : paceMode.taskChannelDurationSec
+        let effectiveDuration = (nightModifier == .speedRush) ? (baseDuration * 0.7) : baseDuration
         let witnesses = witnessingPlayers(for: p)
         var session = activeTaskSessions[playerId] ?? TaskSession(
             objectiveId: guidance.objectiveId,
             title: guidance.title,
             progress: 0.0,
-            durationSec: taskChannelDurationSec,
+            durationSec: effectiveDuration,
             isActivelyChanneling: true,
             isPausedByWitness: !witnesses.isEmpty,
             witnessCount: witnesses.count,
             targetX: guidance.targetX,
             targetY: guidance.targetY
         )
+        session.durationSec = effectiveDuration
         session.targetX = guidance.targetX
         session.targetY = guidance.targetY
         session.isActivelyChanneling = true
@@ -1476,8 +1578,8 @@ public actor MatchEngine {
             return CommandOutcome(accepted: true, message: "⚠️ 旁边有人！任务暂停，对方拍下了现场照片！")
         }
 
-        // Tactile tap-mashing boost! Every [F] tap pushes +26% progress immediately!
-        session.progress += 0.26
+        // Tactile tap-mashing boost! Every [F] tap pushes progress immediately!
+        session.progress += (nightModifier == .speedRush) ? 0.34 : 0.26
         if session.progress >= 1.0 {
             session.progress = 1.0
             activeTaskSessions[playerId] = session
@@ -1538,6 +1640,11 @@ public actor MatchEngine {
             createdAt: matchTime
         )
         leverageCards.append(card)
+        if var mutActor = players[playerId] {
+            mutActor.stats.photosSnapped += 1
+            players[playerId] = mutActor
+        }
+        completeBonusIfMatching(for: playerId, kind: .snapPhoto)
         GameLogger.shared.info("SNAP", "\(actor.displayName) 用 [C] 咔嚓抓拍了 \(caught.displayName)：\(roomName)·\(reason)")
         recordHighlight(kind: "blackmail", actor: actor.displayName, target: caught.displayName, item: "拍立得照片", x: caught.x, y: caught.y)
         return CommandOutcome(accepted: true, message: "📸 咔嚓！拍下了「\(caught.displayName)」在\(roomName)的现场照片！")
@@ -1662,7 +1769,8 @@ public actor MatchEngine {
             return CommandOutcome(accepted: false, message: "需为真凶、持有锐器，或对方手握你的把柄卡才可绝境灭口！")
         }
 
-        let cooldown: Double = actor.isKiller ? 22.0 : 30.0
+        let killerCD: Double = (nightModifier == .longBlackout) ? 16.0 : 22.0
+        let cooldown: Double = actor.isKiller ? killerCD : 30.0
         guard matchTime - actor.lastKillTime >= cooldown else {
             return CommandOutcome(accepted: false, message: "灭口冷却中")
         }
@@ -1729,10 +1837,11 @@ public actor MatchEngine {
             guard let p = players[playerId], p.status == .alive else { return CommandOutcome(accepted: false) }
         }
         phase = .roundtable
+        let rtDuration = (paceMode == .classic) ? scenario.meta.roundtableDurationSec : paceMode.roundtableDurationSec
         roundtable = RoundtableState(
             callerId: playerId,
             isFinalVote: isFinalVote,
-            phaseEndsAt: matchTime + scenario.meta.roundtableDurationSec
+            phaseEndsAt: matchTime + rtDuration
         )
         let callerName = players[playerId]?.displayName ?? "系统"
         announce(isFinalVote ? "天亮倒计时！最后一次圆桌庭审开始！" : "\(callerName) 摇响铜铃！全员集合圆桌对质！")
@@ -1758,6 +1867,7 @@ public actor MatchEngine {
             mutActor.stats.blackmailsSent += 1
             players[playerId] = mutActor
         }
+        completeBonusIfMatching(for: playerId, kind: .blackmailSomeone)
         recordHighlight(kind: "blackmail", actor: actor.displayName, target: target.displayName, item: nil, x: actor.x, y: actor.y)
         return CommandOutcome(accepted: true, message: "私密勒索已送达 \(target.displayName)")
     }
@@ -1786,8 +1896,13 @@ public actor MatchEngine {
             createdAt: matchTime
         )
         secretPacts.append(pact)
+        if var mutActor = players[playerId] {
+            mutActor.stats.pactsProposed += 1
+            players[playerId] = mutActor
+        }
+        completeBonusIfMatching(for: playerId, kind: .proposePact)
         GameLogger.shared.info("PACT", "\(actor.displayName) 向 \(target.displayName) 发起塑料同盟血契")
-        return CommandOutcome(accepted: true, message: "🤝 已向 \(target.displayName) 发起封口血契！守约各+30分并免1条轻罪！")
+        return CommandOutcome(accepted: true, message: "🤝 已向 \(target.displayName) 发起封口血契！结盟后共享盟友雷达，守约各+30分！")
     }
 
     private func handleRespondPact(playerId: String, pactId: String, accept: Bool) -> CommandOutcome {
@@ -1850,7 +1965,13 @@ public actor MatchEngine {
         return CommandOutcome(accepted: true, message: "🩸 反杀成功！你扯下了行凶者的一颗沾血衣扣掉在地上！")
     }
 
-    private func handleDemandWithLeverage(playerId: String, cardId: String, demandText: String, demandItemTransfer: Bool) -> CommandOutcome {
+    private func handleDemandWithLeverage(
+        playerId: String,
+        cardId: String,
+        demandText: String,
+        demandItemTransfer: Bool,
+        demandSilence: Bool = false
+    ) -> CommandOutcome {
         guard let idx = leverageCards.firstIndex(where: { $0.id == cardId }),
               leverageCards[idx].holderId == playerId,
               !leverageCards[idx].isTorn else {
@@ -1861,6 +1982,9 @@ public actor MatchEngine {
             return CommandOutcome(accepted: false)
         }
         let text = demandText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultMsg = demandSilence
+            ? "答应圆桌不投我，我就当场撕掉把柄卡！"
+            : "交出你身上的一件物品，我就当场撕掉把柄卡！"
         let offer = BlackmailOffer(
             id: "off_\(UUID().uuidString.prefix(8))",
             cardId: card.id,
@@ -1869,8 +1993,9 @@ public actor MatchEngine {
             toPlayerId: target.id,
             toPlayerName: target.displayName,
             cardSummary: "[\(card.clockTimeText) \(card.roomName)] \(card.looksSuspiciousBecause)",
-            demandText: text.isEmpty ? "交出你身上的一件物品，我就当场撕掉把柄卡！" : String(text.prefix(80)),
+            demandText: text.isEmpty ? defaultMsg : String(text.prefix(80)),
             demandItemTransfer: demandItemTransfer,
+            demandSilence: demandSilence,
             status: "pending",
             createdAt: matchTime
         )
@@ -1878,8 +2003,9 @@ public actor MatchEngine {
         var mutHolder = holder
         mutHolder.stats.blackmailsSent += 1
         players[playerId] = mutHolder
-        GameLogger.shared.info("LEVERAGE", "\(holder.displayName) 用把柄卡敲诈 \(target.displayName): \(offer.demandText)")
-        return CommandOutcome(accepted: true, message: "已向 \(target.displayName) 发起把柄交易！")
+        completeBonusIfMatching(for: playerId, kind: .blackmailSomeone)
+        GameLogger.shared.info("LEVERAGE", "\(holder.displayName) 用把柄卡敲诈 \(target.displayName)(silence=\(demandSilence)): \(offer.demandText)")
+        return CommandOutcome(accepted: true, message: demandSilence ? "已向 \(target.displayName) 发出「封口禁票」勒索！" : "已向 \(target.displayName) 发起把柄交易！")
     }
 
     private func handleRespondBlackmailOffer(playerId: String, offerId: String, accept: Bool) -> CommandOutcome {
@@ -1906,10 +2032,17 @@ public actor MatchEngine {
                 items[victimItem.id] = moved
                 transferredName = victimItem.name
             }
-            GameLogger.shared.info("LEVERAGE", "\(offer.toPlayerName) 接受勒索交易，把柄卡已撕毁，转移物品=\(transferredName ?? "无")")
-            recordHighlight(kind: "blackmail", actor: offer.fromPlayerName, target: offer.toPlayerName, item: transferredName ?? "封口协议", x: players[playerId]?.x ?? 0, y: players[playerId]?.y ?? 0)
+            // Optionally silence victim from voting against blackmailer in roundtable!
+            var silenceSuffix = ""
+            if offer.demandSilence, var mutedPlayer = players[playerId] {
+                mutedPlayer.silencedAgainstPlayerIds.insert(offer.fromPlayerId)
+                players[playerId] = mutedPlayer
+                silenceSuffix = "，并承诺圆桌绝不投 \(offer.fromPlayerName)"
+            }
+            GameLogger.shared.info("LEVERAGE", "\(offer.toPlayerName) 接受勒索交易，把柄卡已撕毁，转移物品=\(transferredName ?? "无") silence=\(offer.demandSilence)")
+            recordHighlight(kind: "blackmail", actor: offer.fromPlayerName, target: offer.toPlayerName, item: transferredName ?? (offer.demandSilence ? "封口禁票协议" : "封口协议"), x: players[playerId]?.x ?? 0, y: players[playerId]?.y ?? 0)
             let suffix = transferredName.map { "，交出了「\($0)」" } ?? ""
-            return CommandOutcome(accepted: true, message: "🤝 交易达成\(suffix)，对方把柄卡已当场撕毁！")
+            return CommandOutcome(accepted: true, message: "🤝 交易达成\(suffix)\(silenceSuffix)，对方把柄卡已当场撕毁！")
         } else {
             offer.status = "rejected"
             blackmailOffers[oIdx] = offer
@@ -2130,10 +2263,14 @@ public actor MatchEngine {
         if targetId != "skip" && players[targetId] == nil {
             return CommandOutcome(accepted: false)
         }
+        // Enforce Polaroid silence deal: cannot vote out someone you promised silence to!
+        if targetId != "skip" && voter.silencedAgainstPlayerIds.contains(targetId) {
+            let holderName = players[targetId]?.displayName ?? "对方"
+            return CommandOutcome(accepted: false, message: "🤐 你已签下封口协议，本局不能投票指控 \(holderName)！")
+        }
         rt.votes[playerId] = targetId
-        roundtable = rt
 
-        // Check for dramatic PLASTIC ALLIANCE BETRAYAL!
+        // Check for dramatic PLASTIC ALLIANCE BETRAYAL with point steal!
         if targetId != "skip" {
             for idx in secretPacts.indices where secretPacts[idx].status == "active" {
                 let p = secretPacts[idx]
@@ -2141,18 +2278,32 @@ public actor MatchEngine {
                 if isPair {
                     secretPacts[idx].status = "betrayed"
                     secretPacts[idx].betrayedById = playerId
+                    betrayalCount += 1
+                    let stealAmount = (nightModifier == .doubleTrouble) ? 50 : 35
+                    var stolen = stealAmount
+                    if var ally = players[targetId] {
+                        stolen = min(stealAmount, max(0, ally.score))
+                        ally.score = max(0, ally.score - stolen)
+                        players[targetId] = ally
+                    }
                     var traitor = voter
                     traitor.stats.betrayedAlly = true
+                    traitor.score += max(stealAmount, stolen)
                     players[playerId] = traitor
+                    completeBonusIfMatching(for: playerId, kind: .betrayAlly)
                     let allyName = players[targetId]?.displayName ?? "盟友"
-                    let msg = "💔 塑料同盟当场背刺！\(voter.displayName) 在圆桌上反手把盟友 \(allyName) 投了！！"
+                    let msg = "💔 塑料同盟当场背刺！\(voter.displayName) 反手把盟友 \(allyName) 投了，夺走 \(max(stealAmount, stolen)) 分！！"
+                    rt.betrayalBanner = msg
+                    rt.betrayalSeq += 1
                     announce(msg)
                     pushFeed(msg)
                     GameLogger.shared.info("PACT", msg)
-                    recordHighlight(kind: "present", actor: voter.displayName, target: allyName, item: "当场背刺盟友！", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+                    recordHighlight(kind: "betrayal", actor: voter.displayName, target: allyName, item: "背刺夺走\(max(stealAmount, stolen))分", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
                 }
             }
         }
+
+        roundtable = rt
 
         let aliveCount = players.values.filter { $0.status == .alive }.count
         if rt.votes.count >= aliveCount {
@@ -2209,7 +2360,8 @@ public actor MatchEngine {
 
         roundtable = nil
         phase = .freeRoam
-        phaseTimer = max(60.0, scenario.meta.matchDurationSec - matchTime)
+        let elapsed = max(0, matchTime - freeRoamStartTime)
+        phaseTimer = max(45.0, freeRoamDurationSec - elapsed)
     }
 
     private func handleGhostHaunt(playerId: String, fixtureId: String) -> CommandOutcome {
@@ -2303,17 +2455,65 @@ public actor MatchEngine {
         }
     }
 
+    private func updateCurrentActAndTwist() {
+        let elapsed = max(0, matchTime - freeRoamStartTime)
+        let ratio = elapsed / max(1.0, freeRoamDurationSec)
+        let nextAct: MatchAct
+        if ratio < 0.40 {
+            nextAct = .act1Quiet
+        } else if ratio < 0.80 {
+            nextAct = .act2Chaos
+        } else {
+            nextAct = .act3Dawn
+        }
+        guard nextAct != currentAct else { return }
+        currentAct = nextAct
+        switch nextAct {
+        case .act1Quiet:
+            break
+        case .act2Chaos:
+            announce("⚡️ 第二幕 · 雷暴乱斗！全场灯光不稳，趁乱甩锅或抓拍！")
+            pushFeed("进入第二幕：雷暴乱斗阶段！")
+            if !isBlackout {
+                let dur: Double = (nightModifier == .longBlackout) ? 26.0 : 18.0
+                let flashes: [Double] = (nightModifier == .longBlackout) ? [2, 6, 10, 14, 19, 23] : [3, 8, 13]
+                triggerBlackout(duration: dur, headline: "⚡️ 雷暴炸响！进入第二幕「乱斗时刻」！", lightningOffsets: flashes)
+            }
+        case .act3Dawn:
+            announce("🌅 第三幕 · 黎明倒计时！没藏好黑料的人将被警方一并铐走！")
+            pushFeed("进入第三幕：天快亮了，抓紧完成任务或摇铃甩锅！")
+            if nightModifier == .longBlackout && !isBlackout {
+                triggerBlackout(duration: 16.0, headline: "⚡️ 黎明前最后一次跳闸！谁在摸黑行动？", lightningOffsets: [2, 6, 11])
+            }
+        }
+    }
+
+    private func completeBonusIfMatching(for playerId: String, kind: BonusChallengeKind) {
+        guard var p = players[playerId], !p.bonusCompleted, let bonus = p.bonusObjective, bonus.kind == kind else { return }
+        p.bonusCompleted = true
+        p.stats.bonusCompleted = true
+        p.score += bonus.rewardPoints
+        players[playerId] = p
+        pushFeed("🌟 达成动态悬赏「\(bonus.title)」(+\(bonus.rewardPoints)分)！")
+        recordHighlight(kind: "objectiveComplete", actor: p.displayName, target: nil, item: "悬赏：\(bonus.title)", x: p.x, y: p.y)
+    }
+
     private func checkScheduledEvents() {
+        let scale = max(0.35, freeRoamDurationSec / max(1.0, scenario.meta.matchDurationSec))
+        let elapsed = max(0, matchTime - freeRoamStartTime)
         for ev in scenario.events {
             guard !triggeredEventIDs.contains(ev.id) else { continue }
-            if matchTime >= ev.triggerWindowStartSec && matchTime <= ev.triggerWindowEndSec {
+            let start = ev.triggerWindowStartSec * scale
+            let end = ev.triggerWindowEndSec * scale
+            if elapsed >= start && elapsed <= end {
                 triggeredEventIDs.insert(ev.id)
                 switch ev.type {
                 case "blackout_lightning":
                     let intervals = (ev.payload["lightningIntervals"] ?? "3,8,14")
                         .split(separator: ",")
                         .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-                    triggerBlackout(duration: ev.durationSec, headline: ev.headline, lightningOffsets: intervals)
+                    let extraDur = (nightModifier == .longBlackout) ? 8.0 : 0.0
+                    triggerBlackout(duration: ev.durationSec + extraDur, headline: ev.headline, lightningOffsets: intervals)
                 case "random_lock":
                     let cands = (ev.payload["candidateDoors"] ?? "")
                         .split(separator: ",")
@@ -2368,16 +2568,20 @@ public actor MatchEngine {
         let policeCharges = computePoliceCharges(winner: winner)
 
         lastReplay = ReplayLog(
+            matchId: currentMatchId,
             scenarioId: scenario.id,
             scenarioTitle: scenario.title,
             durationSec: max(1.0, matchTime),
+            paceMode: paceMode,
+            nightModifier: nightModifier,
             ending: ending,
             killerPlayerIds: killerIDs,
             titles: titles,
             revealedObjectives: revealedObjs,
             policeCharges: policeCharges,
             frames: replayFrames,
-            highlights: replayHighlights
+            highlights: replayHighlights,
+            betrayalCount: betrayalCount
         )
         roundtable = nil
         phase = .replaySummary
@@ -2423,6 +2627,8 @@ public actor MatchEngine {
                 } else {
                     verdict = "😈 完美脱身！"
                 }
+                let winBonus = (!arrested && !slain) ? 60 : 0
+                let finalScore = p.score + winBonus
                 return PoliceChargeRecord(
                     id: pid,
                     playerId: pid,
@@ -2431,7 +2637,10 @@ public actor MatchEngine {
                     isKiller: true,
                     arrested: arrested && !slain,
                     verdictTitle: verdict,
-                    charges: charges
+                    charges: charges,
+                    personalScore: finalScore,
+                    personalVictory: (!arrested && !slain),
+                    bonusCompleted: p.bonusCompleted
                 )
             }
 
@@ -2472,13 +2681,23 @@ public actor MatchEngine {
             }
 
             let arrested = (winner == "nobody") || !charges.isEmpty
+            if !arrested && p.objectiveCompleted {
+                completeBonusIfMatching(for: pid, kind: .surviveClean)
+            }
+            let updatedScore = (players[pid]?.score ?? p.score) + (winner == "innocents" && !arrested ? 30 : 0)
+            let updatedBonusDone = players[pid]?.bonusCompleted ?? p.bonusCompleted
+
             let verdict: String
             if p.stats.killedRealKiller {
                 verdict = "⚔️ 手刃真凶（仍按重罪收押）"
             } else if p.stats.killsCount > 0 {
                 verdict = "⛓ 灭口凶犯（重罪收押）"
+            } else if !arrested && winner == "innocents" {
+                verdict = "👑 完美脱身！"
             } else if !arrested {
                 verdict = "🕊 清白脱身！"
+            } else if winner == "innocents" && !p.objectiveCompleted {
+                verdict = "🚔 抓到凶手但自己进局子"
             } else if winner == "killer" && p.stats.wasWronglyJailed {
                 verdict = "😭 头号冤种（替凶手顶罪）"
             } else {
@@ -2493,7 +2712,10 @@ public actor MatchEngine {
                 isKiller: false,
                 arrested: arrested,
                 verdictTitle: verdict,
-                charges: charges.isEmpty ? ["所有痕迹均已处理干净，警方毫无破绽可抓"] : charges
+                charges: charges.isEmpty ? ["所有痕迹均已处理干净，警方毫无破绽可抓"] : charges,
+                personalScore: updatedScore,
+                personalVictory: !arrested,
+                bonusCompleted: updatedBonusDone
             )
         }
     }
@@ -2555,7 +2777,10 @@ public actor MatchEngine {
     }
 
     private func recordHighlight(kind: String, actor: String?, target: String?, item: String?, x: Double, y: Double) {
-        let tpl = scenario.dialogues.replayTemplates[kind] ?? "{actor} 进行了操作"
+        let fallback = (kind == "betrayal")
+            ? "💔 {actor} 反手背刺盟友 {target}（{item}）！"
+            : "{actor} 进行了操作"
+        let tpl = scenario.dialogues.replayTemplates[kind] ?? fallback
         var text = tpl
             .replacingOccurrences(of: "{actor}", with: actor ?? "某人")
             .replacingOccurrences(of: "{target}", with: target ?? "对方")

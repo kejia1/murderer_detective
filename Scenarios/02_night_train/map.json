@@ -1,0 +1,48 @@
+{
+  "tileSize": 24,
+  "gridWidth": 68,
+  "gridHeight": 20,
+  "ambientColorHex": "#0E1622",
+  "rooms": [
+    { "id": "head_cab", "name": "车头驾驶室", "x": 2, "y": 4, "width": 11, "height": 12, "floorStyle": "stone_cold", "isBasement": false },
+    { "id": "dining_car", "name": "霓虹餐车", "x": 14, "y": 4, "width": 14, "height": 12, "floorStyle": "carpet_red", "isBasement": false },
+    { "id": "sleeper_a", "name": "甲等卧铺", "x": 29, "y": 4, "width": 12, "height": 12, "floorStyle": "wood_warm", "isBasement": false },
+    { "id": "sleeper_b", "name": "乙等卧铺", "x": 42, "y": 4, "width": 12, "height": 12, "floorStyle": "wood_dark", "isBasement": false },
+    { "id": "baggage_car", "name": "行李车厢/禁闭", "x": 55, "y": 4, "width": 11, "height": 12, "floorStyle": "tile_stone", "isBasement": true }
+  ],
+  "doors": [
+    { "id": "door_cab_dining", "name": "驾驶室铁门", "roomA": "head_cab", "roomB": "dining_car", "x": 324, "y": 240, "width": 24, "height": 60, "isHorizontal": false, "initiallyLocked": false },
+    { "id": "door_dining_a", "name": "甲等连廊门", "roomA": "dining_car", "roomB": "sleeper_a", "x": 684, "y": 240, "width": 24, "height": 60, "isHorizontal": false, "initiallyLocked": false },
+    { "id": "door_a_b", "name": "卧铺隔门", "roomA": "sleeper_a", "roomB": "sleeper_b", "x": 996, "y": 240, "width": 24, "height": 60, "isHorizontal": false, "initiallyLocked": false },
+    { "id": "door_b_baggage", "name": "行李舱重门", "roomA": "sleeper_b", "roomB": "baggage_car", "x": 1308, "y": 240, "width": 24, "height": 60, "isHorizontal": false, "initiallyLocked": false }
+  ],
+  "containers": [
+    { "id": "cab_locker", "name": "值班工具柜", "roomId": "head_cab", "x": 120, "y": 312, "kind": "wardrobe", "canHidePlayer": true },
+    { "id": "dining_counter", "name": "吧台暗格", "roomId": "dining_car", "x": 408, "y": 324, "kind": "desk", "canHidePlayer": false },
+    { "id": "sleeper_a_safe", "name": "包厢保险箱", "roomId": "sleeper_a", "x": 840, "y": 332, "kind": "safe", "canHidePlayer": false },
+    { "id": "sleeper_a_berth", "name": "下铺帘幕", "roomId": "sleeper_a", "x": 760, "y": 148, "kind": "wardrobe", "canHidePlayer": true },
+    { "id": "sleeper_b_trunk", "name": "旅人旧皮箱", "roomId": "sleeper_b", "x": 1152, "y": 324, "kind": "trunk", "canHidePlayer": false },
+    { "id": "baggage_crate", "name": "海运木箱", "roomId": "baggage_car", "x": 1500, "y": 152, "kind": "wardrobe", "canHidePlayer": true }
+  ],
+  "fixtures": [
+    { "id": "cab_fusebox", "name": "主供电控制箱", "roomId": "head_cab", "x": 204, "y": 324, "kind": "fusebox" },
+    { "id": "dining_stove", "name": "餐车锅炉", "roomId": "dining_car", "x": 588, "y": 328, "kind": "fireplace" },
+    { "id": "dining_clock", "name": "列车报时钟", "roomId": "dining_car", "x": 504, "y": 336, "kind": "clock" },
+    { "id": "dining_bell", "name": "紧急拉铃", "roomId": "dining_car", "x": 504, "y": 228, "kind": "bell" },
+    { "id": "dining_jukebox", "name": "铜号留声机", "roomId": "dining_car", "x": 608, "y": 144, "kind": "hauntable" },
+    { "id": "sleeper_a_desk_fixture", "name": "乘务交接台", "roomId": "sleeper_a", "x": 916, "y": 240, "kind": "objectiveDesk" },
+    { "id": "sleeper_a_shoerack", "name": "头等鞋架", "roomId": "sleeper_a", "x": 912, "y": 148, "kind": "shoeRack", "payload": "heel" },
+    { "id": "sleeper_b_shoerack", "name": "乘务靴架", "roomId": "sleeper_b", "x": 1068, "y": 148, "kind": "shoeRack", "payload": "boot" },
+    { "id": "baggage_incinerator", "name": "废纸燃炉", "roomId": "baggage_car", "x": 1404, "y": 324, "kind": "fireplace" },
+    { "id": "baggage_vent", "name": "车底通风口", "roomId": "baggage_car", "x": 1392, "y": 148, "kind": "vent", "payload": "dining_car" }
+  ],
+  "roundtableAnchor": { "x": 504, "y": 228 },
+  "spawnPoints": [
+    { "roomId": "dining_car", "x": 420, "y": 228 },
+    { "roomId": "dining_car", "x": 504, "y": 168 },
+    { "roomId": "dining_car", "x": 588, "y": 228 },
+    { "roomId": "dining_car", "x": 444, "y": 156 },
+    { "roomId": "dining_car", "x": 564, "y": 156 },
+    { "roomId": "dining_car", "x": 504, "y": 288 }
+  ]
+}

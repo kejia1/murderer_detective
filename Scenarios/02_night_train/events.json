@@ -1,0 +1,34 @@
+{
+  "events": [
+    {
+      "id": "tunnel_blackout",
+      "name": "隧道失电",
+      "type": "blackout_lightning",
+      "triggerWindowStartSec": 45,
+      "triggerWindowEndSec": 100,
+      "durationSec": 20,
+      "headline": "轰隆！跨海列车进入海底隧道，整列灯光瞬间熄灭！",
+      "payload": { "lightningIntervals": "3,8,13,17" }
+    },
+    {
+      "id": "emergency_brake_lock",
+      "name": "急刹锁门",
+      "type": "random_lock",
+      "triggerWindowStartSec": 130,
+      "triggerWindowEndSec": 195,
+      "durationSec": 16,
+      "headline": "刺耳刹车声响起！气动隔门自动落锁，有人被困在车厢里！",
+      "payload": { "candidateDoors": "door_cab_dining,door_dining_a,door_a_b" }
+    },
+    {
+      "id": "radio_bulletin",
+      "name": "海关急电",
+      "type": "late_telegram",
+      "triggerWindowStartSec": 215,
+      "triggerWindowEndSec": 280,
+      "durationSec": 12,
+      "headline": "列车广播滋滋作响：海关已封锁对岸站台，并在通道检出白色不明粉末！",
+      "payload": { "revealTag": "powder" }
+    }
+  ]
+}

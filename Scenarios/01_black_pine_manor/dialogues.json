@@ -14,6 +14,7 @@
     "searchHit": "神探！{actor}在{target}身上搜出了「{item}」！",
     "blackmail": "{actor}凑在{target}耳边低声勒索了一波！",
     "voteOut": "全场投票把{target}五花大绑关进了地下室！",
+    "betrayal": "💔 {actor} 当场背刺盟友 {target}（{item}）！",
     "objectiveComplete": "{actor}居然偷偷完成了自己的见不得光小任务！",
     "ghostHaunt": "阴风阵阵，鬼魂{actor}弄响了房间动静！"
   },

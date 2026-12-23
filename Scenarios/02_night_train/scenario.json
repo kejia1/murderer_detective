@@ -1,0 +1,384 @@
+{
+  "id": "02_night_train",
+  "title": "跨海卧铺火车",
+  "subtitle": "零点隧道停电 · 五节紧逼车厢 · 高密度背刺修罗场",
+  "minPlayers": 2,
+  "maxPlayers": 6,
+  "idealPlayers": 6,
+  "introDurationSec": 25,
+  "matchDurationSec": 360,
+  "roundtableDurationSec": 65,
+  "killerCount": 1,
+  "victim": {
+    "id": "inspector_henrik",
+    "name": "亨里克",
+    "title": "海事稽查员",
+    "roomId": "sleeper_a",
+    "x": 840,
+    "y": 228,
+    "causeSummary": "在甲等卧铺包厢内被重型黄铜扳手击倒，列车刚驶入跨海隧道就突然急刹停电！"
+  },
+  "roles": [
+    {
+      "id": "conductor_lin",
+      "name": "林彻",
+      "title": "列车长",
+      "colorHex": "#3E6B9C",
+      "accentHex": "#F0D475",
+      "shoeType": "boot",
+      "spawnRoomId": "head_cab",
+      "spawnX": 180,
+      "spawnY": 228,
+      "motive": "私自倒卖过三张头等卧铺伪造船票，亨里克正打算靠站后移交海关。",
+      "secretObjective": {
+        "id": "obj_lin_stamp",
+        "title": "补盖假通行章",
+        "description": "带着伪造联票潜入甲等卧铺交接台盖章，掩盖私卖船票的黑料。",
+        "kind": "deliverItemToFixture",
+        "targetItemId": "forged_ticket",
+        "targetFixtureId": "sleeper_a_desk_fixture",
+        "rewardPoints": 45,
+        "looksSuspiciousBecause": "案发后对着乘务交接台鬼祟盖章"
+      },
+      "conflictWith": ["smuggler_wei"],
+      "startingItemIds": ["forged_ticket"],
+      "startingStains": []
+    },
+    {
+      "id": "singer_rosa",
+      "name": "露莎",
+      "title": "驻唱名伶",
+      "colorHex": "#C84B7A",
+      "accentHex": "#F8DCE6",
+      "shoeType": "heel",
+      "spawnRoomId": "dining_car",
+      "spawnX": 432,
+      "spawnY": 216,
+      "motive": "与亨里克曾有密约信件，若被海关公开便会身败名裂。",
+      "secretObjective": {
+        "id": "obj_rosa_seal",
+        "title": "藏匿翡翠发簪",
+        "description": "从甲等包厢保险箱取出「海雾翡翠发簪」，塞进乙等旅人旧皮箱甩锅。",
+        "kind": "stashItemInContainer",
+        "targetItemId": "emerald_hairpin",
+        "targetContainerId": "sleeper_b_trunk",
+        "rewardPoints": 50,
+        "looksSuspiciousBecause": "在尸体旁撬保险箱偷首饰"
+      },
+      "conflictWith": ["broker_chen", "conductor_lin"],
+      "startingItemIds": ["silk_scarf"],
+      "startingStains": []
+    },
+    {
+      "id": "smuggler_wei",
+      "name": "阿威",
+      "title": "货运押运员",
+      "colorHex": "#5D8B68",
+      "accentHex": "#D3E7D4",
+      "shoeType": "boot",
+      "spawnRoomId": "baggage_car",
+      "spawnX": 1452,
+      "spawnY": 228,
+      "motive": "行李车厢暗层藏着未报关的违禁货，亨里克今夜已要求开箱复核。",
+      "secretObjective": {
+        "id": "obj_wei_burn",
+        "title": "焚毁走私货单",
+        "description": "把包厢里的「走私暗舱货单」丢进行李车厢废纸燃炉彻底销毁。",
+        "kind": "burnItem",
+        "targetItemId": "smuggle_manifest",
+        "targetFixtureId": "baggage_incinerator",
+        "rewardPoints": 45,
+        "looksSuspiciousBecause": "在燃炉前冒着黑烟烧单据"
+      },
+      "conflictWith": ["conductor_lin", "medic_yu"],
+      "startingItemIds": ["smuggle_manifest"],
+      "startingStains": ["whitePowder"]
+    },
+    {
+      "id": "broker_chen",
+      "name": "老陈",
+      "title": "票据掮客",
+      "colorHex": "#A07A49",
+      "accentHex": "#F2DFC0",
+      "shoeType": "slipper",
+      "spawnRoomId": "sleeper_b",
+      "spawnX": 1140,
+      "spawnY": 228,
+      "motive": "欠亨里克一笔见不得光的汇票，刚刚在餐车大吵了一架。",
+      "secretObjective": {
+        "id": "obj_chen_hide",
+        "title": "转移空洋酒瓶",
+        "description": "把身上的「加料空酒瓶」塞进吧台暗格或别人口袋，别让警察查出你灌过他酒。",
+        "kind": "plantItemElsewhere",
+        "targetItemId": "spiked_flask",
+        "targetContainerId": "dining_counter",
+        "rewardPoints": 40,
+        "looksSuspiciousBecause": "鬼祟往吧台暗格塞酒瓶"
+      },
+      "conflictWith": ["singer_rosa"],
+      "startingItemIds": ["spiked_flask"],
+      "startingStains": ["wineSplash"]
+    },
+    {
+      "id": "medic_yu",
+      "name": "余医生",
+      "title": "随车校医",
+      "colorHex": "#4C908F",
+      "accentHex": "#D2EFEF",
+      "shoeType": "slipper",
+      "spawnRoomId": "sleeper_a",
+      "spawnX": 780,
+      "spawnY": 264,
+      "motive": "曾被亨里克勒索掩盖一桩海上沉船体检报告。",
+      "secretObjective": {
+        "id": "obj_yu_letter",
+        "title": "藏好检举密函",
+        "description": "把「海上体检密函」塞进餐车吧台暗格，等靠站时由警察接手。",
+        "kind": "stashItemInContainer",
+        "targetItemId": "clinic_report",
+        "targetContainerId": "dining_counter",
+        "rewardPoints": 45,
+        "looksSuspiciousBecause": "拿着密封档案往暗格里藏"
+      },
+      "conflictWith": ["smuggler_wei", "reporter_lin"],
+      "startingItemIds": ["clinic_report", "fake_blood_ampoule"],
+      "startingStains": []
+    },
+    {
+      "id": "reporter_lin",
+      "name": "小周",
+      "title": "夜班记者",
+      "colorHex": "#7A6A9B",
+      "accentHex": "#E3DBF2",
+      "shoeType": "boot",
+      "spawnRoomId": "dining_car",
+      "spawnX": 576,
+      "spawnY": 240,
+      "motive": "偷偷潜上这班跨海夜车抓丑闻，不想刚拍照就撞见真命案。",
+      "secretObjective": {
+        "id": "obj_zhou_burn_roll",
+        "title": "烧掉偷拍底片袋",
+        "description": "捡起餐车掉落的「沾粉证物袋」塞进餐车锅炉销毁，免得自己也被当嫌疑人抓走。",
+        "kind": "burnItem",
+        "targetItemId": "smuggled_powder_bag",
+        "targetFixtureId": "dining_stove",
+        "rewardPoints": 45,
+        "looksSuspiciousBecause": "在餐车锅炉旁紧急焚烧证物袋"
+      },
+      "conflictWith": ["medic_yu", "broker_chen"],
+      "startingItemIds": ["pocket_knife"],
+      "startingStains": []
+    }
+  ],
+  "items": [
+    {
+      "id": "brake_wrench",
+      "name": "沾血黄铜扳手",
+      "description": "卧铺车厢里的重型凶器，手柄还缠着一缕暗红血迹。",
+      "kind": "weapon",
+      "initialLocation": { "type": "floor", "roomId": "sleeper_a", "x": 864, "y": 216 },
+      "tags": ["bloody", "murderWeapon"],
+      "trueOwnerId": null,
+      "colorHex": "#D4A843"
+    },
+    {
+      "id": "emerald_hairpin",
+      "name": "海雾翡翠发簪",
+      "description": "价值不菲的翡翠发簪，刻着海关查扣编号。",
+      "kind": "valuables",
+      "initialLocation": { "type": "container", "containerId": "sleeper_a_safe" },
+      "tags": ["stolenCandidate", "secret"],
+      "trueOwnerId": "singer_rosa",
+      "colorHex": "#4CD39B"
+    },
+    {
+      "id": "forged_ticket",
+      "name": "伪造头等联票",
+      "description": "盖着模糊钢印的假船票，一旦被搜身就说不清。",
+      "kind": "contraband",
+      "initialLocation": { "type": "playerRole", "roleId": "conductor_lin" },
+      "tags": ["incriminating", "forgery", "flammable"],
+      "trueOwnerId": "conductor_lin",
+      "colorHex": "#F3C66E"
+    },
+    {
+      "id": "smuggle_manifest",
+      "name": "走私暗舱货单",
+      "description": "记录着未报关货箱编号的油渍清单。",
+      "kind": "document",
+      "initialLocation": { "type": "playerRole", "roleId": "smuggler_wei" },
+      "tags": ["incriminating", "flammable"],
+      "trueOwnerId": "smuggler_wei",
+      "colorHex": "#E3C998"
+    },
+    {
+      "id": "spiked_flask",
+      "name": "加料空酒瓶",
+      "description": "瓶口沾着微苦红酒与安眠粉末的扁酒壶。",
+      "kind": "contraband",
+      "initialLocation": { "type": "playerRole", "roleId": "broker_chen" },
+      "tags": ["wineStain", "powder", "incriminating"],
+      "trueOwnerId": "broker_chen",
+      "colorHex": "#9F2D3A"
+    },
+    {
+      "id": "clinic_report",
+      "name": "海上体检密函",
+      "description": "写满旧案真相的密封档案袋。",
+      "kind": "document",
+      "initialLocation": { "type": "playerRole", "roleId": "medic_yu" },
+      "tags": ["flammable", "secret"],
+      "trueOwnerId": "medic_yu",
+      "colorHex": "#F5ECD7"
+    },
+    {
+      "id": "fake_blood_ampoule",
+      "name": "舞台假血胶囊",
+      "description": "关键时刻能捏爆假装遇害的道具。",
+      "kind": "gadget",
+      "initialLocation": { "type": "playerRole", "roleId": "medic_yu" },
+      "tags": ["fakeBlood"],
+      "trueOwnerId": "medic_yu",
+      "colorHex": "#FF5A5A"
+    },
+    {
+      "id": "pocket_knife",
+      "name": "防身折叠刀",
+      "description": "刃口锋利的小刀，极易被当成备选凶器。",
+      "kind": "distractor",
+      "initialLocation": { "type": "playerRole", "roleId": "reporter_lin" },
+      "tags": ["sharp"],
+      "trueOwnerId": "reporter_lin",
+      "colorHex": "#C0CBD6"
+    },
+    {
+      "id": "silk_scarf",
+      "name": "绣名真丝丝巾",
+      "description": "沾着淡淡香水味，很适合塞进别人口袋栽赃。",
+      "kind": "personal",
+      "initialLocation": { "type": "playerRole", "roleId": "singer_rosa" },
+      "tags": ["personalMark"],
+      "trueOwnerId": "singer_rosa",
+      "colorHex": "#F299B8"
+    },
+    {
+      "id": "smuggled_powder_bag",
+      "name": "沾粉证物袋",
+      "description": "遗落在餐车通道里的白色粉末纸袋。",
+      "kind": "contraband",
+      "initialLocation": { "type": "floor", "roomId": "dining_car", "x": 468, "y": 144 },
+      "tags": ["powder", "flammable", "incriminating"],
+      "trueOwnerId": null,
+      "colorHex": "#ECEFF1"
+    },
+    {
+      "id": "conductor_camera",
+      "name": "复古拍立得相机",
+      "description": "狭窄车厢里的抓拍神器，一张照片就能封口禁票。",
+      "kind": "gadget",
+      "initialLocation": { "type": "floor", "roomId": "dining_car", "x": 540, "y": 288 },
+      "tags": ["camera"],
+      "trueOwnerId": null,
+      "colorHex": "#FFD54F"
+    }
+  ],
+  "initialDecals": [
+    { "x": 840, "y": 220, "colorHex": "#9E1B1B", "shoeType": "none", "kind": "bloodPool" },
+    { "x": 796, "y": 228, "colorHex": "#8C1818", "shoeType": "boot", "kind": "footprint" },
+    { "x": 476, "y": 148, "colorHex": "#E3ECE5", "shoeType": "none", "kind": "powder" }
+  ],
+  "randomTaskPool": [
+    {
+      "id": "nt_wipe_trace",
+      "title": "擦掉车厢通道里的可疑痕迹",
+      "description": "去甲等卧铺或餐车擦掉地上任意 1 处脚印或粉迹（别人撞见必拍你！）。",
+      "kind": "wipeAnyDecal",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "蹲在走廊里疯狂擦地"
+    },
+    {
+      "id": "nt_tamper_clock",
+      "title": "拨慢餐车报时钟混淆时间",
+      "description": "赶到霓虹餐车中央报时钟，拨慢 30 分钟制造不在场证明。",
+      "kind": "tamperClock",
+      "targetFixtureId": "dining_clock",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "在餐车公然拨动列车报时钟"
+    },
+    {
+      "id": "nt_swap_shoes",
+      "title": "偷换鞋子甩掉卧铺外鞋印",
+      "description": "前往甲等或乙等车厢鞋架偷换一双鞋。",
+      "kind": "swapShoes",
+      "targetFixtureId": "sleeper_b_shoerack",
+      "rewardPoints": 40,
+      "looksSuspiciousBecause": "鬼祟在车厢鞋架换鞋"
+    },
+    {
+      "id": "nt_blackout",
+      "title": "拉闸制造隧道全黑混乱",
+      "description": "潜入车头驾驶室拉一次总电闸，趁黑完成你的交易或灭口！",
+      "kind": "triggerBlackout",
+      "targetFixtureId": "cab_fusebox",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "摸进驾驶室拉断列车供电"
+    },
+    {
+      "id": "nt_burn_manifest",
+      "title": "把可疑纸张丢进锅炉烧毁",
+      "description": "将走私货单或任意可燃证物塞进餐车锅炉或行李车厢燃炉烧成灰。",
+      "kind": "burnItem",
+      "targetItemId": "smuggle_manifest",
+      "targetFixtureId": "baggage_incinerator",
+      "rewardPoints": 50,
+      "looksSuspiciousBecause": "往锅炉里狂塞文件毁尸灭迹"
+    },
+    {
+      "id": "nt_stash_hairpin",
+      "title": "窃走包厢翡翠发簪藏入旧皮箱",
+      "description": "撬开甲等包厢保险箱拿走「海雾翡翠发簪」，塞进乙等旅人旧皮箱。",
+      "kind": "stashItemInContainer",
+      "targetItemId": "emerald_hairpin",
+      "targetContainerId": "sleeper_b_trunk",
+      "rewardPoints": 50,
+      "looksSuspiciousBecause": "刚死人就撬保险箱转移珠宝"
+    },
+    {
+      "id": "nt_stamp_desk",
+      "title": "在乘务交接台偷偷补盖印章",
+      "description": "带着随身物品前往甲等卧铺的乘务交接台盖印。",
+      "kind": "deliverItemToFixture",
+      "targetFixtureId": "sleeper_a_desk_fixture",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "在尸体旁篡改乘务交接单"
+    },
+    {
+      "id": "nt_plant_anywhere",
+      "title": "将脏证塞进他人皮箱或口袋",
+      "description": "把任意随身违禁品塞进乙等旧皮箱或附近乘客的口袋里。",
+      "kind": "plantItemElsewhere",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "趁拥挤偷偷往别人包里塞脏物"
+    }
+  ],
+  "endings": [
+    {
+      "id": "train_killer_win",
+      "title": "隧道惊魂 · 凶手脱身",
+      "winner": "killer",
+      "description": "列车驶出跨海隧道时，冤种替罪羊被铐在行李车厢，真正的凶手拎着行李大摇大摆步入晨雾站台。"
+    },
+    {
+      "id": "train_truth",
+      "title": "靠站告破 · 真相大白",
+      "winner": "innocents",
+      "description": "狭窄车厢里的互相抓拍与背刺反而扯掉了真凶的面具！至于谁私卖船票、谁藏了发簪——海事警察在站台等你们呢。"
+    },
+    {
+      "id": "train_all_jailed",
+      "title": "全车扣留 · 无一清白",
+      "winner": "nobody",
+      "description": "争吵直到列车靠站也没定下凶手，海关干脆封锁五节车厢，把六名各自怀鬼的乘客打包带回局里。"
+    }
+  ]
+}

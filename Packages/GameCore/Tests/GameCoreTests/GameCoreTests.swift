@@ -634,4 +634,209 @@ struct GameCoreTests {
             #expect(await engine.playerState(id: aliveActor)?.stats.betrayedAlly == true)
         }
     }
+
+    @Test("Night Train compact scenario loads and passes validator with zero issues")
+    func testNightTrainScenarioValidation() throws {
+        let pack = try ScenarioLoader.loadScenario(id: "02_night_train")
+        let issues = ScenarioValidator.validate(pack)
+        #expect(issues.isEmpty, "Unexpected validation issues: \(issues)")
+        #expect(pack.meta.roles.count == 6)
+        #expect(pack.map.rooms.count == 5)
+        let summaries = ScenarioLoader.loadScenarioSummaries()
+        #expect(summaries.contains { $0.id == "02_night_train" })
+    }
+
+    @Test("Pace mode sets blitz duration, allKnives spawns knives, and bonus objectives are assigned")
+    func testPaceModeAndAllKnivesModifier() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "02_night_train")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        let paceRes = await engine.handleCommand(.setPaceMode(mode: .blitz), from: "p1")
+        let modRes = await engine.handleCommand(.setNightModifier(modifier: .allKnives), from: "p1")
+        #expect(paceRes.accepted)
+        #expect(modRes.accepted)
+        _ = await engine.handleCommand(.startMatch(fillWithBots: true), from: "p1")
+
+        #expect(await engine.currentPaceMode() == .blitz)
+        #expect(await engine.currentNightModifier() == .allKnives)
+
+        let items = await engine.rawItems()
+        let spawnedKnives = items.filter { $0.id.hasPrefix("modifier_knife_") }
+        #expect(spawnedKnives.count == 6)
+
+        for pid in await engine.allPlayerIDs() {
+            #expect(await engine.playerState(id: pid)?.bonusObjective != nil)
+        }
+
+        for pid in await engine.allPlayerIDs() {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: pid)
+        }
+        let snap = await engine.snapshot(for: "p1")
+        #expect(snap.paceMode == .blitz)
+        #expect(snap.nightModifier == .allKnives)
+        #expect(snap.currentAct == .act1Quiet)
+        #expect(snap.remainingPhaseTime <= MatchPaceMode.blitz.freeRoamDurationSec)
+    }
+
+    @Test("Silence blackmail blocks victim from voting against blackmailer in roundtable")
+    func testSilenceBlackmailBlocksRoundtableVote() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Victim", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Blackmailer")
+        _ = await engine.registerPlayer(id: "p3", displayName: "Other")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        for pid in ["p1", "p2", "p3"] {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: pid)
+        }
+
+        await engine.overrideAssignedObjective(
+            for: "p1",
+            objective: SecretObjectiveDef(
+                id: "test_silence_task",
+                title: "拨钟测试",
+                description: "测试封口禁票",
+                kind: .tamperClock,
+                targetFixtureId: "corridor_clock",
+                rewardPoints: 40,
+                looksSuspiciousBecause: "偷偷拨钟"
+            )
+        )
+        let clock = pack.map.fixtures.first(where: { $0.id == "corridor_clock" })!
+        await engine.teleportForTesting(playerId: "p1", x: clock.x, y: clock.y)
+        await engine.teleportForTesting(playerId: "p2", x: clock.x + 80, y: clock.y)
+        await engine.teleportForTesting(playerId: "p3", x: 1300, y: 800)
+
+        _ = await engine.handleCommand(.startOrResumeTask, from: "p1")
+        for _ in 0..<4 { await engine.tick(dt: 0.05) }
+
+        let p2Snap = await engine.snapshot(for: "p2")
+        guard let card = p2Snap.leverageCards.first(where: { $0.targetPlayerId == "p1" }) else {
+            #expect(Bool(false), "Expected leverage card for blackmailer")
+            return
+        }
+        let demandRes = await engine.handleCommand(.demandSilenceWithLeverage(cardId: card.id, demandText: "不准投我！"), from: "p2")
+        #expect(demandRes.accepted)
+
+        let p1OfferSnap = await engine.snapshot(for: "p1")
+        guard let offer = p1OfferSnap.blackmailOffers.first(where: { $0.status == "pending" && $0.demandSilence }) else {
+            #expect(Bool(false), "Expected pending silence blackmail offer")
+            return
+        }
+        let acceptRes = await engine.handleCommand(.respondBlackmailOffer(offerId: offer.id, accept: true), from: "p1")
+        #expect(acceptRes.accepted)
+        #expect(await engine.playerState(id: "p1")?.silencedAgainstPlayerIds.contains("p2") == true)
+
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        let blockedVote = await engine.handleCommand(.castVote(targetPlayerId: "p2"), from: "p1")
+        #expect(!blockedVote.accepted)
+        let allowedVote = await engine.handleCommand(.castVote(targetPlayerId: "p3"), from: "p1")
+        #expect(allowedVote.accepted)
+    }
+
+    @Test("Active pact exposes allyBeacon across fog-of-war and doubleTrouble betrayal steals 50 points")
+    func testAllyBeaconAndBrutalBetrayal() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Ally1", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Ally2")
+        _ = await engine.registerPlayer(id: "p3", displayName: "Third")
+        _ = await engine.handleCommand(.setNightModifier(modifier: .doubleTrouble), from: "p1")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        for pid in ["p1", "p2", "p3"] {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: pid)
+        }
+
+        // Place allies far apart in separate rooms
+        await engine.teleportForTesting(playerId: "p1", x: 264, y: 780)
+        await engine.teleportForTesting(playerId: "p2", x: 1272, y: 240)
+
+        let prop = await engine.handleCommand(.proposePact(targetPlayerId: "p2"), from: "p1")
+        #expect(prop.accepted)
+        guard let pact = (await engine.snapshot(for: "p2")).secretPacts.first(where: { $0.status == "pending" }) else {
+            #expect(Bool(false), "Expected pending pact")
+            return
+        }
+        _ = await engine.handleCommand(.respondPact(pactId: pact.id, accept: true), from: "p2")
+
+        let beaconSnap = await engine.snapshot(for: "p1")
+        #expect(beaconSnap.allyBeacons.contains { $0.id == "p2" })
+
+        let p1ScoreBefore = await engine.playerState(id: "p1")?.score ?? 0
+        let p2ScoreBefore = await engine.playerState(id: "p2")?.score ?? 0
+
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        let voteRes = await engine.handleCommand(.castVote(targetPlayerId: "p2"), from: "p1")
+        #expect(voteRes.accepted)
+
+        let rtSnap = await engine.snapshot(for: "p1")
+        #expect((rtSnap.roundtable?.betrayalSeq ?? 0) >= 1)
+        #expect(rtSnap.roundtable?.betrayalBanner != nil)
+        let p1ScoreAfter = await engine.playerState(id: "p1")?.score ?? 0
+        let p2ScoreAfter = await engine.playerState(id: "p2")?.score ?? 0
+        #expect(p1ScoreAfter >= p1ScoreBefore + 50)
+        #expect(p2ScoreAfter <= p2ScoreBefore)
+    }
+
+    @Test("PlayerArchive records matches, unlocks titles, completes bounties, and persists JSON")
+    func testPlayerArchivePersistenceAndRewards() throws {
+        var archive = PlayerArchive()
+        let replay = ReplayLog(
+            matchId: "test_match_001",
+            scenarioId: "02_night_train",
+            scenarioTitle: "跨海卧铺火车",
+            durationSec: 165,
+            paceMode: .blitz,
+            nightModifier: .allKnives,
+            ending: EndingDef(id: "train_truth", title: "真相大白", winner: "innocents", description: "告破"),
+            killerPlayerIds: ["p2"],
+            titles: [
+                TitleAward(id: "betrayal_master", playerId: "p1", playerName: "A", roleName: "林彻", title: "年度背刺大师", description: "背刺")
+            ],
+            revealedObjectives: [
+                ObjectiveRevealEntry(id: "p1", playerName: "A", taskTitle: "烧单据", looksSuspiciousBecause: "烧纸", completed: true)
+            ],
+            policeCharges: [
+                PoliceChargeRecord(
+                    id: "p1",
+                    playerId: "p1",
+                    playerName: "A",
+                    roleName: "林彻",
+                    isKiller: false,
+                    arrested: false,
+                    verdictTitle: "👑 完美脱身！",
+                    charges: ["无犯罪记录"],
+                    personalScore: 115,
+                    personalVictory: true,
+                    bonusCompleted: true
+                )
+            ],
+            frames: [],
+            highlights: [],
+            betrayalCount: 1
+        )
+
+        let res = archive.recordMatch(replay: replay, localPlayerId: "p1")
+        #expect(res.xpGained > 0)
+        #expect(res.newlyUnlockedTitles == ["年度背刺大师"])
+        #expect(archive.totalMatches == 1)
+        #expect(archive.personalWins == 1)
+        #expect(archive.totalBetrayals == 1)
+        #expect(archive.completedBountyIDs.contains("bounty_first_escape"))
+        #expect(archive.completedBountyIDs.contains("bounty_betray_once"))
+        #expect(archive.completedBountyIDs.contains("bounty_high_score"))
+
+        // Duplicate match ID should be ignored
+        let dup = archive.recordMatch(replay: replay, localPlayerId: "p1")
+        #expect(dup.xpGained == 0)
+
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("md_archive_test_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        archive.attachNewspaperPath("/tmp/test_paper.png", forMatchId: "test_match_001")
+        PlayerArchiveStore.save(archive, to: tempURL)
+        let loaded = PlayerArchiveStore.load(from: tempURL)
+        #expect(loaded == archive)
+        #expect(loaded.matches.first?.newspaperPath == "/tmp/test_paper.png")
+    }
 }

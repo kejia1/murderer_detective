@@ -1,0 +1,37 @@
+{
+  "replayTemplates": {
+    "pickup": "{actor}在狭窄车厢里顺走了「{item}」",
+    "plant": "{actor}趁乱把「{item}」塞进了{target}！",
+    "wipe": "{actor}蹲在通道里疯狂擦拭污渍，生怕被监控拍到！",
+    "burn": "{actor}把「{item}」塞进了锅炉，浓烟差点触发火警！",
+    "swapShoes": "{actor}偷换了「{target}」，想靠鞋印撇清自己！",
+    "tamperClock": "{actor}拨慢了餐车报时钟，强行伪造时间线！",
+    "kill": "惨叫响彻车厢！{actor}对{target}痛下杀手！",
+    "blackout": "海底隧道停电！整列火车陷入伸手不见五指的黑！",
+    "lightning": "⚡️ 信号灯闪过一瞬间，有人拎着东西冲过车厢连接处！",
+    "present": "{actor}啪地把「{item}」拍在餐桌上指控{target}！",
+    "searchFail": "翻车！侦探{actor}搜错了清白的{target}，徽章当场摔碎！",
+    "searchHit": "神探！{actor}在{target}口袋里摸出了「{item}」！",
+    "blackmail": "{actor}在车厢角落把{target}堵住低声勒索！",
+    "voteOut": "全车乘客一拥而上，把{target}锁进了行李车厢！",
+    "betrayal": "💔 {actor} 在圆桌反手背刺盟友 {target}（{item}）！",
+    "objectiveComplete": "{actor}居然趁乱偷偷掩盖了自己的丑事！",
+    "ghostHaunt": "汽笛呜咽，鬼魂{actor}弄响了车厢机关！"
+  },
+  "titleRules": [
+    { "id": "oscar_detective", "title": "影帝级侦探", "description": "一边带节奏查案，一边瞒天过海", "metric": "killerWasDetective" },
+    { "id": "vigilante_jailbird", "title": "替天行道但还得坐牢", "description": "黑吃黑手刃了真凶，警察：那你也得跟我走", "metric": "vigilanteJailbird" },
+    { "id": "betrayal_master", "title": "年度背刺大师", "description": "说好互保的塑料同盟，开庭第一秒反手就把你卖了", "metric": "betrayalMaster" },
+    { "id": "scapegoat_king", "title": "冤种天花板", "description": "唯一干正事的倒霉蛋，偏偏背了黑锅", "metric": "wronglyJailed" },
+    { "id": "busy_peeper", "title": "全屋最忙偷窥狂", "description": "哪儿有鬼祟动静哪儿就有你", "metric": "mostActions" },
+    { "id": "dirty_hands", "title": "物理栽赃大师", "description": "塞东西比真凶还熟练", "metric": "mostPlants" },
+    { "id": "friendly_fire", "title": "精准误伤王", "description": "带头投错人，好人最大内鬼", "metric": "clownDetective" },
+    { "id": "ghost_troll", "title": "午夜骚扰鬼", "description": "出局了也不忘把活人吓一跳", "metric": "mostHaunts" }
+  ],
+  "roundtablePrompts": [
+    "刚过餐车门你跑什么？",
+    "这把扳手沾的是谁的血？",
+    "包厢保险箱怎么开了！",
+    "别装了，我刚拿拍立得拍到你！"
+  ]
+}

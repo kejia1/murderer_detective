@@ -56,43 +56,59 @@ public struct BotRunner: Sendable {
                     continue
                 }
 
-                // 1. Respond to pending BlackmailOffers & SecretPacts!
+                // 1. Respond to pending BlackmailOffers & SecretPacts strategically!
+                let holdingDirty = snap.items.contains {
+                    $0.location == .player(playerId: id) && ($0.tags.contains("bloody") || $0.tags.contains("incriminating") || $0.tags.contains("stolenCandidate") || $0.tags.contains("murderWeapon"))
+                }
                 for offer in snap.blackmailOffers where offer.toPlayerId == id && offer.status == "pending" {
-                    let accept = Int.random(in: 0..<100) < 55
-                    _ = await engine.handleCommand(.respondBlackmailOffer(offerId: offer.id, accept: accept), from: id)
+                    let acceptChance = (holdingDirty || !p.objectiveCompleted) ? 68 : 35
+                    _ = await engine.handleCommand(.respondBlackmailOffer(offerId: offer.id, accept: Int.random(in: 0..<100) < acceptChance), from: id)
                 }
                 for pact in snap.secretPacts where pact.targetId == id && pact.status == "pending" {
-                    let accept = Int.random(in: 0..<100) < 65
-                    _ = await engine.handleCommand(.respondPact(pactId: pact.id, accept: accept), from: id)
+                    let acceptChance = p.isKiller ? 80 : 65 // Killers love fake alliances!
+                    _ = await engine.handleCommand(.respondPact(pactId: pact.id, accept: Int.random(in: 0..<100) < acceptChance), from: id)
                 }
 
-                // 2. If bot holds an untorn LeverageCard (Polaroid!), blackmail or ring bell!
+                // 2. If bot holds an untorn LeverageCard (Polaroid!), blackmail (item or silence!) or ring bell!
                 let myCards = snap.leverageCards.filter { $0.holderId == id && !$0.isTorn }
                 if let card = myCards.first {
                     let alreadySent = snap.blackmailOffers.contains { $0.cardId == card.id }
-                    if !alreadySent && Int.random(in: 0..<100) < 65 {
-                        _ = await engine.handleCommand(
-                            .demandWithLeverage(cardId: card.id, demandText: "交出你身上的东西，不然开会我就甩出你的照片！", demandItemTransfer: true),
-                            from: id
-                        )
-                    } else if Int.random(in: 0..<100) < 16 {
+                    if !alreadySent && Int.random(in: 0..<100) < 70 {
+                        if Bool.random() {
+                            _ = await engine.handleCommand(
+                                .demandSilenceWithLeverage(cardId: card.id, demandText: "答应圆桌不投我，这张照片我立刻撕掉！"),
+                                from: id
+                            )
+                        } else {
+                            _ = await engine.handleCommand(
+                                .demandWithLeverage(cardId: card.id, demandText: "交出你身上的东西，不然开会我就甩出你的照片！", demandItemTransfer: true),
+                                from: id
+                            )
+                        }
+                    } else if snap.currentAct != .act1Quiet && Int.random(in: 0..<100) < 18 {
                         _ = await engine.handleCommand(.ringBell, from: id)
                         decisionCooldown[id] = 2.0
                         continue
                     }
                 }
 
-                // 3. Killer bot opportunistic plays: wipe blood, plant items, kill isolated target!
+                // 3. Killer bot dramatic plays: trigger blackout, wipe blood, plant dirty items, strike isolated guests!
                 if p.isKiller {
-                    if p.stains.contains(.bloodSleeve) && Int.random(in: 0..<100) < 40 {
+                    if p.stains.contains(.bloodSleeve) && Int.random(in: 0..<100) < 42 {
                         _ = await engine.handleCommand(.wipeSelfBlood, from: id)
+                    } else if !snap.isBlackout,
+                              let fuse = scenario.map.fixtures.first(where: { $0.kind == "fusebox" }),
+                              hypot(fuse.x - p.x, fuse.y - p.y) <= 84,
+                              Int.random(in: 0..<100) < 38 {
+                        _ = await engine.handleCommand(.togglePower(fixtureId: fuse.id), from: id)
                     } else if let nearDecal = snap.decals.first(where: { hypot($0.x - p.x, $0.y - p.y) < 70 }) {
                         _ = await engine.handleCommand(.wipeDecal(decalId: nearDecal.id), from: id)
-                    } else if let target = snap.players.first(where: { $0.id != id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 76 }) {
-                        let nearbyOthers = snap.players.filter { $0.id != id && $0.id != target.id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 220 }.count
-                        if nearbyOthers == 0 && Int.random(in: 0..<100) < 35 {
+                    } else if let target = snap.players.first(where: { $0.id != id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 78 }) {
+                        let nearbyOthers = snap.players.filter { $0.id != id && $0.id != target.id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < (snap.isBlackout ? 130 : 220) }.count
+                        let strikeChance = snap.isBlackout ? 60 : 38
+                        if nearbyOthers == 0 && Int.random(in: 0..<100) < strikeChance {
                             _ = await engine.handleCommand(.killPlayer(targetPlayerId: target.id), from: id)
-                        } else if let carried = snap.items.first(where: { $0.location == .player(playerId: id) }), Int.random(in: 0..<100) < 20 {
+                        } else if let carried = snap.items.first(where: { $0.location == .player(playerId: id) }), Int.random(in: 0..<100) < 28 {
                             _ = await engine.handleCommand(.plantItemOnPlayer(itemId: carried.id, targetPlayerId: target.id), from: id)
                         }
                     }
@@ -103,7 +119,7 @@ public struct BotRunner: Sendable {
                     let distToGoal = hypot(g.targetX - p.x, g.targetY - p.y)
                     if distToGoal <= 96 {
                         if snap.activeTaskProgress?.isPausedByWitness == true {
-                            // Someone walked in! Pretend to leave by picking a random corridor point
+                            // Someone walked in! Pretend to leave by picking another room center
                             _ = await engine.handleCommand(.cancelTask, from: id)
                             if let room = scenario.map.rooms.randomElement() {
                                 let r = room.worldRect(tileSize: scenario.map.tileSize)
@@ -141,6 +157,7 @@ public struct BotRunner: Sendable {
                         }
                     }
                 } else if waypoints[id] == nil || hypot((waypoints[id]?.x ?? 0) - p.x, (waypoints[id]?.y ?? 0) - p.y) < 28 {
+                    // After finishing main task, patrol toward higher-traffic rooms for social chaos!
                     if let nextRoom = scenario.map.rooms.randomElement() {
                         let r = nextRoom.worldRect(tileSize: scenario.map.tileSize)
                         waypoints[id] = Point2D(
@@ -150,21 +167,22 @@ public struct BotRunner: Sendable {
                     }
                 }
 
-                // 5. Opportunistic social interactions: snap photo, propose pact, pickup clues, report corpses
-                if let nearOther = snap.players.first(where: { $0.id != id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 92 }) {
-                    if Int.random(in: 0..<100) < 10 {
-                        _ = await engine.handleCommand(.proposePact(targetPlayerId: nearOther.id), from: id)
-                    } else if nearOther.isPanicking && Int.random(in: 0..<100) < 35 {
+                // 5. Opportunistic social drama: snap stained/panicking guests, propose alliances, report corpses!
+                if let nearOther = snap.players.first(where: { $0.id != id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 120 }) {
+                    let hasSuspiciousTell = nearOther.isPanicking || !nearOther.stains.isEmpty || nearOther.visibleAct != nil
+                    if hasSuspiciousTell && Int.random(in: 0..<100) < 42 {
                         _ = await engine.handleCommand(.snapPhoto(targetPlayerId: nearOther.id), from: id)
+                    } else if hypot(nearOther.x - p.x, nearOther.y - p.y) < 92 && Int.random(in: 0..<100) < (p.isKiller ? 18 : 14) {
+                        _ = await engine.handleCommand(.proposePact(targetPlayerId: nearOther.id), from: id)
                     }
                 }
                 if let deadNear = snap.players.first(where: { $0.status == .dead && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 120 }),
-                   !p.isKiller, Int.random(in: 0..<100) < 24 {
+                   !p.isKiller, Int.random(in: 0..<100) < 30 {
                     _ = await engine.handleCommand(.ringBell, from: id)
                     _ = deadNear
                 }
 
-                decisionCooldown[id] = Double.random(in: 0.25...0.55)
+                decisionCooldown[id] = Double.random(in: 0.25...0.52)
 
             case .roundtable:
                 guard p.status == .alive, let rt = snap.roundtable else {
@@ -172,45 +190,62 @@ public struct BotRunner: Sendable {
                     continue
                 }
                 let candidates = snap.players.filter { $0.status == .alive && $0.id != id }
+                let myAllies = Set(snap.secretPacts.filter { $0.status == "active" }.compactMap { pact -> String? in
+                    if pact.proposerId == id { return pact.targetId }
+                    if pact.targetId == id { return pact.proposerId }
+                    return nil
+                })
+                let silencedTargets = Set(p.silencedAgainstPlayerIds)
+                let votable = candidates.filter { !silencedTargets.contains($0.id) }
 
                 // 1. Slam untorn Polaroid LeverageCards!
                 if let card = snap.leverageCards.first(where: { $0.holderId == id && !$0.isTorn && !$0.isPresented }),
-                   Int.random(in: 0..<100) < 75 {
+                   Int.random(in: 0..<100) < 80 {
                     _ = await engine.handleCommand(.presentLeverageCard(cardId: card.id, slogan: "看我抓拍到的铁证！"), from: id)
                 }
-                // 2. Shout OBJECTION if accused!
+                // 2. Shout OBJECTION if accused (or defending an ally)!
                 if let againstMe = rt.presented.first(where: { $0.targetPlayerId == id && !$0.wasObjected }),
-                   !rt.objectedByPlayers.contains(id), Int.random(in: 0..<100) < 70 {
+                   !rt.objectedByPlayers.contains(id), Int.random(in: 0..<100) < 75 {
                     _ = await engine.handleCommand(.objectEvidence(presentedId: againstMe.id, counterItemId: nil, slogan: "反对！我当时根本不在那儿！"), from: id)
                 }
                 // 3. Detective bot uses search on highest-suspicion suspect!
                 if p.isDetective, !rt.detectiveSearchUsed,
                    let topSuspect = candidates.max(by: { (rt.suspicionScores[$0.id] ?? 0) < (rt.suspicionScores[$1.id] ?? 0) }),
-                   Int.random(in: 0..<100) < 65 {
+                   Int.random(in: 0..<100) < 70 {
                     _ = await engine.handleCommand(.detectiveSearch(targetPlayerId: topSuspect.id), from: id)
                 }
-                // 4. Present physical evidence
+                // 4. Present physical evidence targeting best-matching suspect via EvidenceRelations!
+                let courtPeople = snap.players.map(CourtPerson.init(player:))
                 if let ev = snap.items.first(where: { $0.location == .player(playerId: id) && ($0.tags.contains("bloody") || $0.tags.contains("buttonClue") || $0.tags.contains("incriminating")) }),
-                   let suspect = candidates.randomElement(),
-                   Int.random(in: 0..<100) < 42 {
-                    let shout = scenario.dialogues.roundtablePrompts.randomElement() ?? "看这个！"
-                    _ = await engine.handleCommand(.presentEvidence(itemId: ev.id, targetPlayerId: suspect.id, slogan: shout), from: id)
+                   Int.random(in: 0..<100) < 55 {
+                    let briefing = EvidenceRelations.briefing(item: ev, scenario: scenario, people: courtPeople)
+                    let matchingTarget = briefing.strongPlayerIds.first { tid in candidates.contains(where: { $0.id == tid }) }
+                    let target = matchingTarget ?? candidates.randomElement()?.id
+                    if let target {
+                        let shout = scenario.dialogues.roundtablePrompts.randomElement() ?? "看这个！"
+                        _ = await engine.handleCommand(.presentEvidence(itemId: ev.id, targetPlayerId: target, slogan: shout), from: id)
+                    }
                 }
-                // 5. Smart vote weighted by suspicionScores (with occasional pact betrayal!)
+                // 5. Smart vote respecting silence deals + strategic plastic alliance betrayals!
                 if rt.votes[id] == nil {
-                    let topTarget = candidates.max { (rt.suspicionScores[$0.id] ?? 0) < (rt.suspicionScores[$1.id] ?? 0) }
+                    let nonAlly = votable.filter { !myAllies.contains($0.id) }
+                    let pool = nonAlly.isEmpty ? votable : nonAlly
+                    let topTarget = votable.max { (rt.suspicionScores[$0.id] ?? 0) < (rt.suspicionScores[$1.id] ?? 0) }
                     let topScore = topTarget.flatMap { rt.suspicionScores[$0.id] } ?? 0
                     let choice: String
-                    if topScore >= 30, let t = topTarget {
+                    if let t = topTarget, myAllies.contains(t.id), (p.isKiller || topScore >= 55 || p.bonusObjective?.kind == .betrayAlly), Int.random(in: 0..<100) < 60 {
+                        // Dramatic plastic alliance backstab!
                         choice = t.id
-                    } else if Int.random(in: 0..<100) < 30 {
-                        choice = "skip"
+                    } else if topScore >= 28, let t = topTarget {
+                        choice = t.id
+                    } else if let randomNonAlly = pool.randomElement(), Int.random(in: 0..<100) < 65 {
+                        choice = randomNonAlly.id
                     } else {
-                        choice = candidates.randomElement()?.id ?? "skip"
+                        choice = "skip"
                     }
                     _ = await engine.handleCommand(.castVote(targetPlayerId: choice), from: id)
                 }
-                decisionCooldown[id] = Double.random(in: 1.0...2.2)
+                decisionCooldown[id] = Double.random(in: 0.9...2.0)
 
             case .lobby, .replaySummary:
                 decisionCooldown[id] = 1.0
