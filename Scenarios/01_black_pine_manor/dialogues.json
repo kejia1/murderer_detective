@@ -1,0 +1,36 @@
+{
+  "replayTemplates": {
+    "pickup": "{actor}鬼鬼祟祟摸走了「{item}」",
+    "plant": "{actor}竟然把「{item}」偷偷塞进了{target}！",
+    "wipe": "{actor}蹲在地上疯狂擦拭血迹，心虚指数飙升！",
+    "burn": "{actor}把「{item}」扔进壁炉烧了，头顶还冒着黑烟！",
+    "swapShoes": "{actor}偷换了「{target}」，准备伪造脚印！",
+    "tamperClock": "{actor}拨慢了走廊大挂钟，强行制造不在场证明！",
+    "kill": "惨剧！{actor}对{target}痛下杀手！",
+    "blackout": "停电！全屋陷入伸手不见五指的黑！",
+    "lightning": "⚡闪电劈亮了山庄，有人拖着东西闪过！",
+    "present": "{actor}啪地拍桌甩出「{item}」指控{target}！",
+    "searchFail": "翻车！侦探{actor}搜错了清白的{target}，徽章碎成一地！",
+    "searchHit": "神探！{actor}在{target}身上搜出了「{item}」！",
+    "blackmail": "{actor}凑在{target}耳边低声勒索了一波！",
+    "voteOut": "全场投票把{target}五花大绑关进了地下室！",
+    "objectiveComplete": "{actor}居然偷偷完成了自己的见不得光小任务！",
+    "ghostHaunt": "阴风阵阵，鬼魂{actor}弄响了房间动静！"
+  },
+  "titleRules": [
+    { "id": "oscar_detective", "title": "影帝级侦探", "description": "一边带节奏查案，一边瞒天过海", "metric": "killerWasDetective" },
+    { "id": "vigilante_jailbird", "title": "替天行道但还得坐牢", "description": "黑吃黑手刃了真凶，警察：那你也得跟我走", "metric": "vigilanteJailbird" },
+    { "id": "betrayal_master", "title": "年度背刺大师", "description": "说好互保的塑料同盟，开庭第一秒反手就把你卖了", "metric": "betrayalMaster" },
+    { "id": "scapegoat_king", "title": "冤种天花板", "description": "唯一干正事的倒霉蛋，偏偏背了黑锅", "metric": "wronglyJailed" },
+    { "id": "busy_peeper", "title": "全屋最忙偷窥狂", "description": "哪儿有鬼祟动静哪儿就有你", "metric": "mostActions" },
+    { "id": "dirty_hands", "title": "物理栽赃大师", "description": "塞东西比真凶还熟练", "metric": "mostPlants" },
+    { "id": "friendly_fire", "title": "精准误伤王", "description": "带头投错人，好人最大内鬼", "metric": "clownDetective" },
+    { "id": "ghost_troll", "title": "午夜骚扰鬼", "description": "出局了也不忘把活人吓一跳", "metric": "mostHaunts" }
+  ],
+  "roundtablePrompts": [
+    "看这双鞋！",
+    "你袖口沾的是什么？！",
+    "这东西怎么在你口袋里！",
+    "别狡辩，我刚才亲眼看见你！"
+  ]
+}

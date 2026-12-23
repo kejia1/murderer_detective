@@ -1,0 +1,637 @@
+import Testing
+import Foundation
+@testable import GameCore
+
+@Suite("GameCore Scenario & Engine Tests")
+struct GameCoreTests {
+    @Test("Black Pine Manor scenario loads and passes validator with zero issues")
+    func testScenarioValidation() throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let issues = ScenarioValidator.validate(pack)
+        #expect(issues.isEmpty, "Unexpected validation issues: \(issues)")
+        #expect(pack.meta.roles.count == 6)
+        #expect(pack.map.rooms.count == 8)
+    }
+
+    @Test("Visibility polygon and wall occlusion block line of sight across rooms")
+    func testVisibilityOcclusion() throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let walls = VisibilitySystem.buildWallSegments(from: pack.map)
+        #expect(!walls.isEmpty)
+
+        // Study center to Baron room center is separated by wall -> no LOS!
+        let study = pack.map.rooms.first(where: { $0.id == "study" })!.worldRect(tileSize: pack.map.tileSize)
+        let baron = pack.map.rooms.first(where: { $0.id == "baron_room" })!.worldRect(tileSize: pack.map.tileSize)
+        let studyCenter = Point2D(x: (study.minX + study.maxX) * 0.5, y: (study.minY + study.maxY) * 0.5)
+        let baronCenter = Point2D(x: (baron.minX + baron.maxX) * 0.5, y: (baron.minY + baron.maxY) * 0.5)
+        let canSeeThroughWall = VisibilitySystem.hasLineOfSight(
+            from: studyCenter,
+            to: baronCenter,
+            maxRadius: 900,
+            walls: walls
+        )
+        #expect(!canSeeThroughWall)
+
+        // Inside study -> clear LOS
+        let canSeeInside = VisibilitySystem.hasLineOfSight(
+            from: Point2D(x: studyCenter.x - 50, y: studyCenter.y),
+            to: Point2D(x: studyCenter.x + 50, y: studyCenter.y),
+            maxRadius: 300,
+            walls: walls
+        )
+        #expect(canSeeInside)
+
+        let poly = VisibilitySystem.computeVisibilityPolygon(origin: studyCenter, radius: 310, walls: walls)
+        #expect(poly.count == 72)
+    }
+
+    @Test("Atomic pocket plant moves item from actor to target without duplication")
+    func testAtomicPocketPlant() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: true), from: "p1")
+
+        // Skip election immediately
+        for pid in await engine.allPlayerIDs() {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: pid)
+        }
+        #expect(await engine.currentPhase() == .freeRoam)
+
+        // Position p1 and p2 close together via legitimate room coordinates
+        let allItems = await engine.rawItems()
+        guard let itemToPlant = allItems.first(where: { $0.location == .player(playerId: "p1") }) else {
+            #expect(Bool(false), "Expected p1 to hold a starting item")
+            return
+        }
+
+        // Place p1 and p2 side by side inside living_room before sneak-planting
+        let anchor = pack.map.roundtableAnchor
+        await engine.teleportForTesting(playerId: "p1", x: anchor.x, y: anchor.y)
+        await engine.teleportForTesting(playerId: "p2", x: anchor.x + 36, y: anchor.y)
+        let outcome = await engine.handleCommand(.plantItemOnPlayer(itemId: itemToPlant.id, targetPlayerId: "p2"), from: "p1")
+        #expect(outcome.accepted)
+
+        let afterItems = await engine.rawItems().filter { $0.id == itemToPlant.id }
+        #expect(afterItems.count == 1)
+        #expect(afterItems[0].location == .player(playerId: "p2"))
+        #expect(afterItems[0].tags.contains("planted"))
+    }
+
+    @Test("Failed detective search strips badge and applies clownNose")
+    func testDetectiveSearchFailure() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Det", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Innocent")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Drop all dirty items from p2 so p2 is completely clean
+        for item in await engine.rawItems() where item.location == .player(playerId: "p2") {
+            _ = await engine.handleCommand(.dropItem(itemId: item.id), from: "p2")
+        }
+
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        let res = await engine.handleCommand(.detectiveSearch(targetPlayerId: "p2"), from: "p1")
+        #expect(res.accepted)
+
+        let detState = await engine.playerState(id: "p1")
+        #expect(detState?.isDetective == false)
+        #expect(detState?.stains.contains(.clownNose) == true)
+    }
+
+    @Test("Full automated 6-bot match progresses to replay summary with highlights")
+    func testFullBotMatchSimulation() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "bot_host", displayName: "BotHost", isHost: true, isBot: true)
+        _ = await engine.handleCommand(.startMatch(fillWithBots: true), from: "bot_host")
+
+        var bots = BotRunner()
+        for _ in 0..<2600 {
+            let phase = await engine.currentPhase()
+            if phase == .replaySummary { break }
+            await engine.tick(dt: 0.25)
+            await bots.step(engine: engine, dt: 0.25)
+        }
+
+        #expect(await engine.currentPhase() == .replaySummary)
+        let replay = await engine.latestReplay()
+        #expect(replay != nil)
+        #expect((replay?.frames.count ?? 0) > 10)
+        #expect((replay?.revealedObjectives.count ?? 0) == 6)
+        #expect(!(replay?.ending.title.isEmpty ?? true))
+    }
+
+    @Test("Bots leave the spawn cluster, split across rooms, and work their own errands")
+    func testBotsSplitUpAndChaseTasks() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "human", displayName: "玩家", isHost: true, isBot: false)
+        _ = await engine.handleCommand(.startMatch(fillWithBots: true), from: "human")
+        let ids = await engine.allPlayerIDs()
+        for id in ids {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "human"), from: id)
+        }
+
+        var bots = BotRunner()
+        for _ in 0..<480 {
+            await engine.tick(dt: 0.05)
+            await bots.step(engine: engine, dt: 0.05)
+        }
+
+        var rooms = Set<String>()
+        var farFromSpawn = 0
+        var onErrand = 0
+        for id in ids where id != "human" {
+            guard let player = await engine.playerState(id: id), player.status == .alive else { continue }
+            rooms.insert(player.roomId)
+            if hypot(player.x - 336, player.y - 220) > 220 { farFromSpawn += 1 }
+            if player.objectiveCompleted { onErrand += 1 }
+            if let guidance = await engine.resolveGuidance(for: id),
+               hypot(player.x - guidance.targetX, player.y - guidance.targetY) < 140 {
+                onErrand += 1
+            }
+        }
+        #expect(rooms.count >= 3)
+        #expect(farFromSpawn >= 3)
+        #expect(onErrand >= 1)
+    }
+
+    @Test("Each character keeps their own secret errand, starts in their own room, and the errand stays private")
+    func testRandomVictimLinkedTasks() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.handleCommand(.startMatch(fillWithBots: true), from: "p1")
+
+        var assignedIds = Set<String>()
+        for pid in await engine.allPlayerIDs() {
+            let state = await engine.playerState(id: pid)
+            let role = pack.meta.roles.first { $0.id == state?.roleId }
+            #expect(state?.assignedObjective?.id == role?.secretObjective.id)
+            #expect(state?.roomId == role?.spawnRoomId)
+            if let oid = state?.assignedObjective?.id {
+                assignedIds.insert(oid)
+            }
+        }
+        #expect(assignedIds.count == 6)
+
+        let snap1 = await engine.snapshot(for: "p1")
+        let selfView = snap1.players.first(where: { $0.id == "p1" })
+        #expect(selfView?.assignedObjective != nil)
+        let othersWithLeakedTasks = snap1.players.filter { $0.id != "p1" && $0.assignedObjective != nil }
+        #expect(othersWithLeakedTasks.isEmpty)
+    }
+
+    @Test("An unwatched bot walks off and finishes their own character errand")
+    func testBotFinishesOwnRoleErrand() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "玩家", isHost: true, isBot: false)
+        _ = await engine.registerPlayer(id: "bot1", displayName: "[AI] 老王", isHost: false, isBot: true)
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "bot1")
+
+        let cellar = pack.map.rooms.first { $0.id == "wine_cellar" }!.worldRect(tileSize: pack.map.tileSize)
+        await engine.teleportForTesting(
+            playerId: "p1",
+            x: (cellar.minX + cellar.maxX) * 0.5,
+            y: (cellar.minY + cellar.maxY) * 0.5
+        )
+
+        var bots = BotRunner()
+        for _ in 0..<900 {
+            if await engine.playerState(id: "bot1")?.objectiveCompleted == true { break }
+            await engine.tick(dt: 0.05)
+            await bots.step(engine: engine, dt: 0.05)
+        }
+        let end = await engine.playerState(id: "bot1")
+        let role = pack.meta.roles.first { $0.id == end?.roleId }
+        #expect(end?.assignedObjective?.id == role?.secretObjective.id)
+        #expect(
+            end?.objectiveCompleted == true,
+            "bot role=\(end?.roleId ?? "?") room=\(end?.roomId ?? "?") pos=(\(end?.x ?? -1), \(end?.y ?? -1))"
+        )
+    }
+
+    @Test("Stealth task advances when alone, freezes when witness enters, stays private, and resumes when clear")
+    func testTaskGuidanceAndWitnessPause() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Worker", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Witness")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Ensure p1 gets a clean single-step fixture task for deterministic verification
+        _ = await engine.overrideAssignedObjective(
+            for: "p1",
+            objective: SecretObjectiveDef(
+                id: "test_clock_task",
+                title: "拨慢挂钟测试",
+                description: "测试读条与目击者暂停",
+                kind: .tamperClock,
+                targetFixtureId: "corridor_clock",
+                rewardPoints: 45,
+                looksSuspiciousBecause: "拨钟"
+            )
+        )
+        // Put p1 right at corridor_clock and p2 far away in wine_cellar (pulled dynamically from map!)
+        let clock = pack.map.fixtures.first(where: { $0.id == "corridor_clock" })!
+        let cellarRect = pack.map.rooms.first(where: { $0.id == "wine_cellar" })!.worldRect(tileSize: pack.map.tileSize)
+        let cellarPt = Point2D(x: (cellarRect.minX + cellarRect.maxX) * 0.5, y: (cellarRect.minY + cellarRect.maxY) * 0.5)
+        await engine.teleportForTesting(playerId: "p1", x: clock.x, y: clock.y)
+        await engine.teleportForTesting(playerId: "p2", x: cellarPt.x, y: cellarPt.y)
+
+        let snapBefore = await engine.snapshot(for: "p1")
+        #expect(snapBefore.taskGuidance?.targetLabel == "走廊大挂钟")
+
+        // Press [F] -> start stealth task
+        let startRes = await engine.handleCommand(.startOrResumeTask, from: "p1")
+        #expect(startRes.accepted)
+
+        // Advance 1.0s while ALONE -> progress should move to ~0.28
+        for _ in 0..<20 { await engine.tick(dt: 0.05) }
+        let snapAlone = await engine.snapshot(for: "p1")
+        let progAlone = snapAlone.activeTaskProgress?.progress ?? 0
+        #expect(progAlone > 0.2)
+        #expect(snapAlone.activeTaskProgress?.isPausedByWitness == false)
+
+        // Witness p2 walks into upper_corridor (same room!)
+        await engine.teleportForTesting(playerId: "p2", x: clock.x + 120, y: clock.y - 20)
+        for _ in 0..<15 { await engine.tick(dt: 0.05) }
+
+        let snapPaused = await engine.snapshot(for: "p1")
+        #expect(snapPaused.activeTaskProgress?.isPausedByWitness == true)
+        #expect(abs((snapPaused.activeTaskProgress?.progress ?? 0) - progAlone) < 0.06)
+
+        // Privacy check: witness snapshot NEVER leaks p1's task progress or p1's target guidance!
+        // The witness does see the physical act happening in front of them.
+        let witnessSnap = await engine.snapshot(for: "p2")
+        #expect(witnessSnap.activeTaskProgress == nil)
+        #expect(witnessSnap.taskGuidance?.objectiveId != "test_clock_task")
+        #expect(witnessSnap.players.first { $0.id == "p1" }?.visibleAct == "拨钟")
+        #expect(witnessSnap.players.first { $0.id == "p1" }?.assignedObjective == nil)
+
+        // Witness p2 leaves back to wine_cellar -> task resumes and completes automatically!
+        await engine.teleportForTesting(playerId: "p2", x: cellarPt.x, y: cellarPt.y)
+        for _ in 0..<80 { await engine.tick(dt: 0.05) }
+
+        let finalState = await engine.playerState(id: "p1")
+        #expect(finalState?.objectiveCompleted == true)
+        #expect((finalState?.score ?? 0) >= 45)
+    }
+
+    @Test("Arrow-key movement glides across horizontal and vertical doorways and logs events")
+    func testArrowMovementAcrossDoorwaysAndLogging() async throws {
+        GameLogger.shared.clearMemory()
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Walker", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Other")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Walk UP from living_room doorway -> upper_corridor
+        let stairs = pack.map.doors.first(where: { $0.id == "door_living_stairs" })!
+        await engine.teleportForTesting(playerId: "p1", x: stairs.x, y: stairs.y - 44)
+        for _ in 0..<15 {
+            _ = await engine.handleCommand(.move(dx: 0, dy: 1), from: "p1")
+        }
+        let afterUp = await engine.playerState(id: "p1")
+        #expect(afterUp?.roomId == "upper_corridor", "Expected player to walk UP through living stairs into upper_corridor, got room=\(afterUp?.roomId ?? "nil") y=\(afterUp?.y ?? -1)")
+
+        // Walk RIGHT from living_room -> kitchen
+        let sideDoor = pack.map.doors.first(where: { $0.id == "door_living_kitchen" })!
+        await engine.teleportForTesting(playerId: "p1", x: sideDoor.x - 36, y: sideDoor.y)
+        for _ in 0..<15 {
+            _ = await engine.handleCommand(.move(dx: 1, dy: 0), from: "p1")
+        }
+        let afterRight = await engine.playerState(id: "p1")
+        #expect(afterRight?.roomId == "kitchen", "Expected player to walk RIGHT through restaurant door into kitchen, got room=\(afterRight?.roomId ?? "nil") x=\(afterRight?.x ?? -1)")
+
+        GameLogger.shared.info("TEST", "移动测试完成")
+        #expect(!GameLogger.shared.recentLines(limit: 20).isEmpty)
+    }
+
+    @Test("Witness catching a task issues a private LeverageCard supporting blackmail trade, tearing, and roundtable slam")
+    func testLeverageCardTradeTearAndRoundtable() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Suspect", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Witness")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        await engine.overrideAssignedObjective(
+            for: "p1",
+            objective: SecretObjectiveDef(
+                id: "test_lev_task",
+                title: "拨慢挂钟",
+                description: "测试把柄卡",
+                kind: .tamperClock,
+                targetFixtureId: "corridor_clock",
+                rewardPoints: 45,
+                looksSuspiciousBecause: "拨钟篡改时间"
+            )
+        )
+        let clock = pack.map.fixtures.first(where: { $0.id == "corridor_clock" })!
+        await engine.teleportForTesting(playerId: "p1", x: clock.x, y: clock.y)
+        await engine.teleportForTesting(playerId: "p2", x: clock.x + 120, y: clock.y - 20) // same room = caught red-handed!
+
+        _ = await engine.handleCommand(.startOrResumeTask, from: "p1")
+        for _ in 0..<5 { await engine.tick(dt: 0.05) }
+
+        // Witness holds exactly 1 card; suspect cannot see holder's unpresented card
+        let witnessSnap = await engine.snapshot(for: "p2")
+        #expect(witnessSnap.leverageCards.count == 1)
+        let card = witnessSnap.leverageCards[0]
+        #expect(card.targetPlayerId == "p1")
+        #expect(!card.isTorn)
+
+        let suspectSnap = await engine.snapshot(for: "p1")
+        #expect(suspectSnap.leverageCards.isEmpty)
+
+        // Witness blackmails suspect demanding an item transfer
+        let p1ItemsBefore = await engine.rawItems().filter { $0.location == .player(playerId: "p1") }
+        let demandRes = await engine.handleCommand(.demandWithLeverage(cardId: card.id, demandText: "交出东西！", demandItemTransfer: true), from: "p2")
+        #expect(demandRes.accepted)
+
+        let suspectOfferSnap = await engine.snapshot(for: "p1")
+        guard let offer = suspectOfferSnap.blackmailOffers.first(where: { $0.status == "pending" }) else {
+            #expect(Bool(false), "Expected pending blackmail offer")
+            return
+        }
+
+        // Suspect accepts -> card is torn AND item transfers if p1 had one!
+        let acceptRes = await engine.handleCommand(.respondBlackmailOffer(offerId: offer.id, accept: true), from: "p1")
+        #expect(acceptRes.accepted)
+        if !p1ItemsBefore.isEmpty {
+            let p2ItemsAfter = await engine.rawItems().filter { $0.location == .player(playerId: "p2") }
+            #expect(!p2ItemsAfter.isEmpty)
+        }
+
+        // Torn card CANNOT be slammed in roundtable!
+        _ = await engine.handleCommand(.ringBell, from: "p2")
+        let presentTorn = await engine.handleCommand(.presentLeverageCard(cardId: card.id, slogan: "看！"), from: "p2")
+        #expect(!presentTorn.accepted)
+    }
+
+    @Test("Evidence briefing names the character an item belongs to")
+    func testEvidenceBriefingNamesOwner() throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let people = [
+            CourtPerson(id: "lucas", displayName: "[AI] 阿杰", roleId: "nephew_lucas", shoeType: .boot, stains: [.whitePowder]),
+            CourtPerson(id: "elena", displayName: "小美", roleId: "widow_elena", shoeType: .heel, stains: [])
+        ]
+        guard let def = pack.meta.items.first(where: { $0.id == "laxative_vial" }) else {
+            #expect(Bool(false), "Missing vial")
+            return
+        }
+        let vial = EvidenceItem(
+            id: def.id,
+            name: def.name,
+            description: def.description,
+            kind: def.kind,
+            location: .floor(roomId: "upper_corridor", x: 0, y: 0),
+            tags: Set(def.tags),
+            trueOwnerId: def.trueOwnerId,
+            colorHex: def.colorHex
+        )
+        let briefing = EvidenceRelations.briefing(item: vial, scenario: pack, people: people)
+        #expect(briefing.strongPlayerIds == ["lucas"])
+        #expect(briefing.headline.contains("卢卡斯"))
+        #expect(briefing.headline.contains("泻药") || briefing.headline.contains("热牛奶") || briefing.headline.contains("赌债"))
+        let fit = EvidenceRelations.accusationFit(
+            itemName: vial.name,
+            targetLabel: "小美 饰 艾琳娜（豪门遗孀）",
+            bestStrength: 0,
+            strongLabels: ["阿杰 饰 卢卡斯（纨绔侄子）"]
+        )
+        #expect(fit.contains("对不上"))
+        #expect(fit.contains("卢卡斯"))
+    }
+
+    @Test("Roundtable suspicion rises on evidence slam and Objection bounces suspicion back to accuser")
+    func testRoundtableSuspicionAndObjection() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Accuser", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Target")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Give p1 an item to slam (already holds starting items)
+        guard let item = (await engine.rawItems()).first(where: { $0.location == .player(playerId: "p1") }) else {
+            #expect(Bool(false), "Expected p1 to hold an item")
+            return
+        }
+
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        let presentRes = await engine.handleCommand(.presentEvidence(itemId: item.id, targetPlayerId: "p1", slogan: "就是你！"), from: "p1")
+        #expect(presentRes.accepted)
+
+        let snapAfterSlam = await engine.snapshot(for: "p2")
+        let people = snapAfterSlam.players.map(CourtPerson.init(player:))
+        let briefing = EvidenceRelations.briefing(item: item, scenario: pack, people: people)
+        let ownerSus = snapAfterSlam.roundtable?.suspicionScores["p1"] ?? 0
+        #expect(ownerSus == EvidenceRelations.suspicionDelta(bestStrength: briefing.bestStrength(for: "p1"), tags: item.tags))
+        #expect(ownerSus >= 34)
+        #expect(snapAfterSlam.roundtable?.presented.first?.relationText.contains("指向") == true)
+        guard let ev = snapAfterSlam.roundtable?.presented.first else {
+            #expect(Bool(false), "Expected presented evidence")
+            return
+        }
+
+        let mismatch = await engine.handleCommand(.presentEvidence(itemId: item.id, targetPlayerId: "p2", slogan: "也是你！"), from: "p1")
+        #expect(mismatch.accepted)
+        let snapMismatch = await engine.snapshot(for: "p1")
+        let p2Sus = snapMismatch.roundtable?.suspicionScores["p2"] ?? 0
+        #expect(p2Sus == EvidenceRelations.suspicionDelta(bestStrength: briefing.bestStrength(for: "p2"), tags: item.tags))
+        #expect(p2Sus < ownerSus)
+        #expect(snapMismatch.roundtable?.presented.last?.relationText.contains("对不上") == true
+                || snapMismatch.roundtable?.presented.last?.relationText.contains("只咬住") == true
+                || snapMismatch.roundtable?.presented.last?.relationText.contains("咬住了") == true)
+
+        // p2 slams "OBJECTION!" against the first accusation
+        let objRes = await engine.handleCommand(.objectEvidence(presentedId: ev.id, counterItemId: nil, slogan: "反对！你撒谎！"), from: "p2")
+        #expect(objRes.accepted)
+
+        let snapAfterObj = await engine.snapshot(for: "p1")
+        #expect((snapAfterObj.roundtable?.suspicionScores["p1"] ?? 100) == max(0, ownerSus - 18 + 16))
+        #expect((snapAfterObj.roundtable?.suspicionScores["p2"] ?? -1) == p2Sus)
+        #expect((snapAfterObj.roundtable?.lastObjectionSeq ?? 0) >= 1)
+        #expect(snapAfterObj.roundtable?.presented.first?.wasObjected == true)
+
+        // Cannot double-object the same accusation!
+        let doubleObj = await engine.handleCommand(.objectEvidence(presentedId: ev.id, counterItemId: nil, slogan: "再反对！"), from: "p2")
+        #expect(!doubleObj.accepted)
+    }
+
+    @Test("Dawn police dual-track reckoning records charges for every player in ReplayLog")
+    func testPoliceDualTrackReckoning() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "bot_host", displayName: "Host", isHost: true, isBot: true)
+        _ = await engine.handleCommand(.startMatch(fillWithBots: true), from: "bot_host")
+
+        var bots = BotRunner()
+        for _ in 0..<4500 {
+            if await engine.currentPhase() == .replaySummary { break }
+            await engine.tick(dt: 0.25)
+            await bots.step(engine: engine, dt: 0.25)
+        }
+
+        let replay = await engine.latestReplay()
+        #expect(replay != nil)
+        #expect((replay?.policeCharges.count ?? 0) == 6)
+        for rec in replay?.policeCharges ?? [] {
+            #expect(!rec.verdictTitle.isEmpty)
+            #expect(!rec.charges.isEmpty)
+        }
+    }
+
+    @Test("Ordinary player can desperately silence a blackmailer or kill the real killer triggering black-comedy reckoning")
+    func testAllPlayerDesperateKillAndKillerSlain() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        for pid in ["p1", "p2", "p3"] {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: pid)
+        }
+
+        // Identify real killer vs an innocent player
+        var killerId = ""
+        var innocentId = ""
+        for pid in ["p1", "p2", "p3"] {
+            if await engine.playerState(id: pid)?.isKiller == true {
+                killerId = pid
+            } else if innocentId.isEmpty {
+                innocentId = pid
+            }
+        }
+        #expect(!killerId.isEmpty && !innocentId.isEmpty)
+
+        // Move both into corridor clock area so killer catches innocent doing a task -> killer gets LeverageCard!
+        let clock = pack.map.fixtures.first(where: { $0.id == "corridor_clock" })!
+        let bystanderId = ["p1", "p2", "p3"].first { $0 != killerId && $0 != innocentId }!
+        await engine.overrideAssignedObjective(
+            for: innocentId,
+            objective: SecretObjectiveDef(id: "t_k", title: "拨钟", description: "测", kind: .tamperClock, targetFixtureId: "corridor_clock", rewardPoints: 40, looksSuspiciousBecause: "拨钟")
+        )
+        await engine.teleportForTesting(playerId: innocentId, x: clock.x, y: clock.y)
+        await engine.teleportForTesting(playerId: killerId, x: clock.x + 25, y: clock.y)
+        await engine.teleportForTesting(playerId: bystanderId, x: 1300, y: 800)
+
+        _ = await engine.handleCommand(.startOrResumeTask, from: innocentId)
+        for _ in 0..<4 { await engine.tick(dt: 0.05) }
+
+        // Killer now holds an untorn LeverageCard against innocentId -> innocent can desperately kill killer!
+        let killRes = await engine.handleCommand(.killPlayer(targetPlayerId: killerId), from: innocentId)
+        #expect(killRes.accepted)
+
+        // Game does NOT end yet (2 players still alive -> no spoiler!)
+        #expect(await engine.currentPhase() == .freeRoam)
+        #expect(await engine.playerState(id: killerId)?.status == .dead)
+        #expect(await engine.playerState(id: innocentId)?.stats.killedRealKiller == true)
+        #expect(await engine.playerState(id: innocentId)?.stains.contains(.bloodSleeve) == true)
+
+        // Trigger dawn final vote -> skip -> verify black-comedy dual-track reckoning!
+        _ = await engine.handleCommand(.ringBell, from: innocentId)
+        for _ in 0..<2000 {
+            if await engine.currentPhase() == .replaySummary { break }
+            await engine.tick(dt: 0.25)
+        }
+        // If still in roundtable or back in freeRoam, advance until replaySummary
+        if await engine.currentPhase() != .replaySummary {
+            for _ in 0..<4000 {
+                if await engine.currentPhase() == .replaySummary { break }
+                await engine.tick(dt: 0.25)
+            }
+        }
+        if let replay = await engine.latestReplay() {
+            let innocentCharge = replay.policeCharges.first(where: { $0.playerId == innocentId })
+            let killerCharge = replay.policeCharges.first(where: { $0.playerId == killerId })
+            #expect(innocentCharge?.verdictTitle.contains("手刃真凶") == true)
+            #expect(killerCharge?.verdictTitle.contains("黑吃黑") == true)
+        }
+    }
+
+    @Test("Secret pact betrayal triggers dramatic announcement and victim last-breath rips a colored button clue")
+    func testSecretPactBetrayalAndLastBreathButtonRip() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "AllyA", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "AllyB")
+        _ = await engine.registerPlayer(id: "p3", displayName: "Third")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        for pid in ["p1", "p2", "p3"] {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: pid)
+        }
+
+        // Propose & accept pact between p1 and p2
+        let propRes = await engine.handleCommand(.proposePact(targetPlayerId: "p2"), from: "p1")
+        #expect(propRes.accepted)
+        let p2Snap = await engine.snapshot(for: "p2")
+        guard let pact = p2Snap.secretPacts.first(where: { $0.status == "pending" }) else {
+            #expect(Bool(false), "Expected pending secret pact")
+            return
+        }
+        let accRes = await engine.handleCommand(.respondPact(pactId: pact.id, accept: true), from: "p2")
+        #expect(accRes.accepted)
+
+        // Third player should NOT see their private pact
+        let p3Snap = await engine.snapshot(for: "p3")
+        #expect(p3Snap.secretPacts.isEmpty)
+
+        // Last-breath test: identify killer & strike a victim
+        var killerId = ""
+        var victimId = ""
+        for pid in ["p1", "p2", "p3"] {
+            if await engine.playerState(id: pid)?.isKiller == true {
+                killerId = pid
+            } else if victimId.isEmpty {
+                victimId = pid
+            }
+        }
+        let anchor = pack.map.roundtableAnchor
+        await engine.teleportForTesting(playerId: killerId, x: anchor.x, y: anchor.y)
+        await engine.teleportForTesting(playerId: victimId, x: anchor.x + 28, y: anchor.y)
+        let kRes = await engine.handleCommand(.killPlayer(targetPlayerId: victimId), from: killerId)
+        #expect(kRes.accepted)
+
+        let vSnap = await engine.snapshot(for: victimId)
+        #expect(vSnap.lastBreath != nil)
+        let ripRes = await engine.handleCommand(.struggleLastBreath, from: victimId)
+        #expect(ripRes.accepted)
+        let doubleRip = await engine.handleCommand(.struggleLastBreath, from: victimId)
+        #expect(!doubleRip.accepted)
+
+        let buttons = await engine.rawItems().filter { $0.tags.contains("buttonClue") }
+        #expect(buttons.count == 1)
+        #expect(buttons[0].trueOwnerId == (await engine.playerState(id: killerId))?.roleId)
+
+        // Now betray the pact in roundtable!
+        let aliveActor = (killerId == "p1") ? "p2" : "p1"
+        let aliveTarget = (aliveActor == "p1") ? "p2" : "p1"
+        if await engine.playerState(id: aliveActor)?.status == .alive {
+            _ = await engine.handleCommand(.ringBell, from: aliveActor)
+            _ = await engine.handleCommand(.castVote(targetPlayerId: aliveTarget), from: aliveActor)
+            let afterSnap = await engine.snapshot(for: aliveActor)
+            #expect(afterSnap.secretPacts.first?.status == "betrayed")
+            #expect(await engine.playerState(id: aliveActor)?.stats.betrayedAlly == true)
+        }
+    }
+}

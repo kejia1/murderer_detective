@@ -1,0 +1,57 @@
+{
+  "tileSize": 24,
+  "gridWidth": 64,
+  "gridHeight": 42,
+  "ambientColorHex": "#14181F",
+  "rooms": [
+    { "id": "study", "name": "书房", "x": 2, "y": 26, "width": 18, "height": 13, "floorStyle": "carpet_red", "isBasement": false },
+    { "id": "baron_room", "name": "男爵卧室", "x": 21, "y": 26, "width": 13, "height": 13, "floorStyle": "wood_dark", "isBasement": false },
+    { "id": "elena_room", "name": "遗孀卧室", "x": 35, "y": 26, "width": 13, "height": 13, "floorStyle": "wood_warm", "isBasement": false },
+    { "id": "doctor_room", "name": "医生客房", "x": 49, "y": 26, "width": 13, "height": 13, "floorStyle": "wood_dark", "isBasement": false },
+    { "id": "upper_corridor", "name": "二楼长廊", "x": 2, "y": 18, "width": 60, "height": 7, "floorStyle": "runner_green", "isBasement": false },
+    { "id": "living_room", "name": "客厅圆桌厅", "x": 2, "y": 2, "width": 24, "height": 15, "floorStyle": "wood_warm", "isBasement": false },
+    { "id": "kitchen", "name": "厨房", "x": 27, "y": 2, "width": 16, "height": 15, "floorStyle": "tile_stone", "isBasement": false },
+    { "id": "wine_cellar", "name": "酒窖/地下室", "x": 44, "y": 2, "width": 18, "height": 15, "floorStyle": "stone_cold", "isBasement": true }
+  ],
+  "doors": [
+    { "id": "door_study", "name": "书房门", "roomA": "study", "roomB": "upper_corridor", "x": 264, "y": 612, "width": 60, "height": 24, "isHorizontal": true, "initiallyLocked": false },
+    { "id": "door_baron", "name": "男爵房门", "roomA": "baron_room", "roomB": "upper_corridor", "x": 660, "y": 612, "width": 60, "height": 24, "isHorizontal": true, "initiallyLocked": false },
+    { "id": "door_elena", "name": "遗孀房门", "roomA": "elena_room", "roomB": "upper_corridor", "x": 996, "y": 612, "width": 60, "height": 24, "isHorizontal": true, "initiallyLocked": false },
+    { "id": "door_doctor", "name": "医生房门", "roomA": "doctor_room", "roomB": "upper_corridor", "x": 1332, "y": 612, "width": 60, "height": 24, "isHorizontal": true, "initiallyLocked": false },
+    { "id": "door_living_stairs", "name": "客厅主楼梯", "roomA": "living_room", "roomB": "upper_corridor", "x": 336, "y": 420, "width": 72, "height": 24, "isHorizontal": true, "initiallyLocked": false },
+    { "id": "door_kitchen_stairs", "name": "厨房后梯", "roomA": "kitchen", "roomB": "upper_corridor", "x": 840, "y": 420, "width": 60, "height": 24, "isHorizontal": true, "initiallyLocked": false },
+    { "id": "door_cellar_stairs", "name": "酒窖暗梯", "roomA": "wine_cellar", "roomB": "upper_corridor", "x": 1272, "y": 420, "width": 60, "height": 24, "isHorizontal": true, "initiallyLocked": false },
+    { "id": "door_living_kitchen", "name": "餐厅侧门", "roomA": "living_room", "roomB": "kitchen", "x": 636, "y": 228, "width": 24, "height": 60, "isHorizontal": false, "initiallyLocked": false },
+    { "id": "door_kitchen_cellar", "name": "酒窖铁门", "roomA": "kitchen", "roomB": "wine_cellar", "x": 1044, "y": 228, "width": 24, "height": 60, "isHorizontal": false, "initiallyLocked": false }
+  ],
+  "containers": [
+    { "id": "study_safe", "name": "书房保险柜", "roomId": "study", "x": 112, "y": 876, "kind": "safe", "canHidePlayer": false },
+    { "id": "study_desk", "name": "书房红木桌", "roomId": "study", "x": 408, "y": 852, "kind": "desk", "canHidePlayer": false },
+    { "id": "baron_wardrobe", "name": "男爵衣柜", "roomId": "baron_room", "x": 564, "y": 876, "kind": "wardrobe", "canHidePlayer": true },
+    { "id": "elena_wardrobe", "name": "遗孀大衣柜", "roomId": "elena_room", "x": 1092, "y": 876, "kind": "wardrobe", "canHidePlayer": true },
+    { "id": "doctor_bag", "name": "医生旧皮箱", "roomId": "doctor_room", "x": 1416, "y": 852, "kind": "trunk", "canHidePlayer": false },
+    { "id": "living_drawer", "name": "圆桌侧抽屉", "roomId": "living_room", "x": 120, "y": 144, "kind": "desk", "canHidePlayer": false },
+    { "id": "cellar_rack", "name": "年份酒架", "roomId": "wine_cellar", "x": 1416, "y": 144, "kind": "wardrobe", "canHidePlayer": true }
+  ],
+  "fixtures": [
+    { "id": "study_fireplace", "name": "书房壁炉", "roomId": "study", "x": 264, "y": 888, "kind": "fireplace" },
+    { "id": "study_desk_fixture", "name": "遗嘱盖印台", "roomId": "study", "x": 420, "y": 768, "kind": "objectiveDesk" },
+    { "id": "baron_shoerack", "name": "男爵鞋架", "roomId": "baron_room", "x": 756, "y": 864, "kind": "shoeRack", "payload": "boot" },
+    { "id": "elena_shoerack", "name": "高跟鞋架", "roomId": "elena_room", "x": 912, "y": 864, "kind": "shoeRack", "payload": "heel" },
+    { "id": "corridor_clock", "name": "走廊大挂钟", "roomId": "upper_corridor", "x": 540, "y": 564, "kind": "clock" },
+    { "id": "roundtable_bell", "name": "客厅铜铃", "roomId": "living_room", "x": 336, "y": 228, "kind": "bell" },
+    { "id": "kitchen_stove", "name": "厨房灶炉", "roomId": "kitchen", "x": 840, "y": 120, "kind": "fireplace" },
+    { "id": "cellar_fusebox", "name": "总电闸箱", "roomId": "wine_cellar", "x": 1140, "y": 348, "kind": "fusebox" },
+    { "id": "cellar_vent", "name": "地下室通风口", "roomId": "wine_cellar", "x": 1140, "y": 120, "kind": "vent", "payload": "living_room" },
+    { "id": "living_gramophone", "name": "老式留声机", "roomId": "living_room", "x": 552, "y": 120, "kind": "hauntable" }
+  ],
+  "roundtableAnchor": { "x": 336, "y": 228 },
+  "spawnPoints": [
+    { "roomId": "living_room", "x": 240, "y": 228 },
+    { "roomId": "living_room", "x": 336, "y": 312 },
+    { "roomId": "living_room", "x": 432, "y": 228 },
+    { "roomId": "living_room", "x": 240, "y": 144 },
+    { "roomId": "living_room", "x": 432, "y": 144 },
+    { "roomId": "living_room", "x": 336, "y": 144 }
+  ]
+}

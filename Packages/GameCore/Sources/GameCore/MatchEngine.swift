@@ -1,0 +1,2623 @@
+import Foundation
+
+public struct CommandOutcome: Sendable, Equatable {
+    public let accepted: Bool
+    public let message: String?
+
+    public init(accepted: Bool, message: String? = nil) {
+        self.accepted = accepted
+        self.message = message
+    }
+}
+
+/// Authoritative game engine running as a Swift 6 actor to guarantee atomic state transitions.
+public actor MatchEngine {
+    public let scenario: ScenarioPack
+    public let walls: [Segment2D]
+
+    private var seq: Int = 0
+    private var phase: MatchPhase = .lobby
+    private var matchTime: Double = 0
+    private var phaseTimer: Double = 0
+    private var clockOffsetSec: Double = 0
+    private var isBlackout: Bool = false
+    private var blackoutEndsAt: Double = 0
+    private var lightningTimer: Double = 0
+    private var isLightningFlash: Bool = false
+    private var pendingLightningTimes: [Double] = []
+    private var triggeredEventIDs: Set<String> = []
+    private var activeAnnouncement: String?
+    private var announcementEndsAt: Double = 0
+
+    private var players: [String: PlayerState] = [:]
+    private var playerOrder: [String] = []
+    private var items: [String: EvidenceItem] = [:]
+    private var doors: [String: DoorState] = [:]
+    private var decals: [DecalRecord] = []
+    private var nextDecalID: Int = 1
+    private let maxDecals: Int = 300
+
+    private var detectiveVotes: [String: String] = [:]
+    private var roundtable: RoundtableState?
+    private var privateMessages: [BlackmailNote] = []
+    private var leverageCards: [LeverageCard] = []
+    private var blackmailOffers: [BlackmailOffer] = []
+    private var secretPacts: [SecretPact] = []
+    private var lastBreathSessions: [String: LastBreathState] = [:]
+    private var feedMessages: [String] = []
+
+    private var replayFrames: [ReplayFrame] = []
+    private var replayHighlights: [ReplayHighlight] = []
+    private var lastReplayFrameTime: Double = -10
+    private var lastReplay: ReplayLog?
+    private var nextHighlightID: Int = 1
+
+    private struct TaskSession: Sendable {
+        var objectiveId: String
+        var title: String
+        var progress: Double
+        var durationSec: Double
+        var isActivelyChanneling: Bool
+        var isPausedByWitness: Bool
+        var witnessCount: Int
+        var targetX: Double
+        var targetY: Double
+    }
+
+    private var botNamesPool = ["老王", "小美", "阿杰", "林琳", "老陈", "阿凯"]
+    private let interactRange: Double = 86.0
+    private let moveSpeed: Double = 175.0
+    private var activeTaskSessions: [String: TaskSession] = [:]
+    private let taskChannelDurationSec: Double = 3.5
+    private var lastPhotoTime: [String: Double] = [:]
+
+    public init(scenario: ScenarioPack) {
+        self.scenario = scenario
+        self.walls = VisibilitySystem.buildWallSegments(from: scenario.map)
+        let built = Self.buildInitialEntities(from: scenario)
+        self.items = built.items
+        self.doors = built.doors
+        self.decals = built.decals
+        self.nextDecalID = built.nextDecalID
+    }
+
+    // MARK: - Public Queries
+
+    public func currentPhase() -> MatchPhase { phase }
+    public func currentScenario() -> ScenarioPack { scenario }
+    public func allPlayerIDs() -> [String] { playerOrder }
+    public func playerState(id: String) -> PlayerState? { players[id] }
+    public func rawItems() -> [EvidenceItem] { Array(items.values) }
+    public func rawDoors() -> [DoorState] { Array(doors.values) }
+    public func rawDecals() -> [DecalRecord] { decals }
+    public func latestReplay() -> ReplayLog? { lastReplay }
+
+    // Internal helpers for deterministic unit testing
+    func overrideAssignedObjective(for playerId: String, objective: SecretObjectiveDef) {
+        guard var p = players[playerId] else { return }
+        p.assignedObjective = objective
+        p.objectiveCompleted = false
+        players[playerId] = p
+        activeTaskSessions.removeValue(forKey: playerId)
+    }
+
+    func teleportForTesting(playerId: String, x: Double, y: Double) {
+        guard var p = players[playerId] else { return }
+        p.x = x
+        p.y = y
+        if let room = findRoom(at: Point2D(x: x, y: y)) {
+            p.roomId = room.id
+        }
+        players[playerId] = p
+    }
+
+    // MARK: - Connection Management
+
+    @discardableResult
+    public func registerPlayer(id: String, displayName: String, isHost: Bool = false, isBot: Bool = false) -> Bool {
+        if let existing = players[id] {
+            var updated = existing
+            updated.isConnected = true
+            updated.displayName = displayName
+            players[id] = updated
+            return true
+        }
+        guard phase == .lobby else { return false }
+        guard playerOrder.count < scenario.meta.maxPlayers else { return false }
+
+        let roleIndex = playerOrder.count % scenario.meta.roles.count
+        let role = scenario.meta.roles[roleIndex]
+        let spawn = scenario.map.spawnPoints[roleIndex % max(1, scenario.map.spawnPoints.count)]
+        let p = PlayerState(
+            id: id,
+            displayName: displayName,
+            isBot: isBot,
+            isHost: isHost,
+            roleId: role.id,
+            x: spawn.x,
+            y: spawn.y,
+            roomId: spawn.roomId,
+            shoeType: role.shoeType,
+            stains: Set(role.startingStains)
+        )
+        players[id] = p
+        playerOrder.append(id)
+        pushFeed("\(displayName) 进入了山庄大厅（饰演：\(role.title)·\(role.name)）")
+        return true
+    }
+
+    public func disconnectPlayer(id: String) {
+        if phase == .lobby {
+            players.removeValue(forKey: id)
+            playerOrder.removeAll { $0 == id }
+        } else if var p = players[id] {
+            p.isConnected = false
+            players[id] = p
+        }
+    }
+
+    // MARK: - Command Handling
+
+    public func handleCommand(_ cmd: GameCommand, from playerId: String) -> CommandOutcome {
+        switch cmd {
+        case .join(let name):
+            let ok = registerPlayer(id: playerId, displayName: name, isHost: playerOrder.isEmpty)
+            return CommandOutcome(accepted: ok, message: ok ? "已加入" : "房间已满或对局已开始")
+
+        case .startMatch(let fillWithBots):
+            return startMatch(requestedBy: playerId, fillWithBots: fillWithBots)
+
+        case .returnToLobby:
+            return resetToLobby()
+
+        case .voteDetective(let targetId):
+            return handleVoteDetective(voterId: playerId, targetId: targetId)
+
+        case .move(let dx, let dy):
+            return handleMove(playerId: playerId, dx: dx, dy: dy)
+
+        case .setPosition(let x, let y, let angle):
+            return handleSetPosition(playerId: playerId, x: x, y: y, facingAngle: angle)
+
+        case .toggleDoor(let doorId, let lock):
+            return handleToggleDoor(playerId: playerId, doorId: doorId, lock: lock)
+
+        case .pickupItem(let itemId):
+            return handlePickupItem(playerId: playerId, itemId: itemId)
+
+        case .dropItem(let itemId):
+            return handleDropItem(playerId: playerId, itemId: itemId)
+
+        case .stashItem(let itemId, let containerId):
+            return handleStashItem(playerId: playerId, itemId: itemId, containerId: containerId)
+
+        case .takeItemFromContainer(let itemId, let containerId):
+            return handleTakeItem(playerId: playerId, itemId: itemId, containerId: containerId)
+
+        case .plantItemOnPlayer(let itemId, let targetId):
+            return handlePlantOnPlayer(playerId: playerId, itemId: itemId, targetId: targetId)
+
+        case .burnItem(let itemId, let fixtureId):
+            return handleBurnItem(playerId: playerId, itemId: itemId, fixtureId: fixtureId)
+
+        case .deliverItem(let itemId, let fixtureId):
+            return handleDeliverItem(playerId: playerId, itemId: itemId, fixtureId: fixtureId)
+
+        case .wipeDecal(let decalId):
+            return handleWipeDecal(playerId: playerId, decalId: decalId)
+
+        case .wipeSelfBlood:
+            return handleWipeSelfBlood(playerId: playerId)
+
+        case .toggleHide(let containerId):
+            return handleToggleHide(playerId: playerId, containerId: containerId)
+
+        case .swapShoes(let fixtureId):
+            return handleSwapShoes(playerId: playerId, fixtureId: fixtureId)
+
+        case .tamperClock(let fixtureId):
+            return handleTamperClock(playerId: playerId, fixtureId: fixtureId)
+
+        case .togglePower(let fixtureId):
+            return handleTogglePower(playerId: playerId, fixtureId: fixtureId)
+
+        case .useFakeBlood(let itemId):
+            return handleFakeBlood(playerId: playerId, itemId: itemId)
+
+        case .startOrResumeTask:
+            return handleStartOrResumeTask(playerId: playerId)
+
+        case .cancelTask:
+            if var s = activeTaskSessions[playerId] {
+                s.isActivelyChanneling = false
+                s.isPausedByWitness = false
+                activeTaskSessions[playerId] = s
+            }
+            return CommandOutcome(accepted: true)
+
+        case .snapPhoto(let targetId):
+            return handleSnapPhoto(playerId: playerId, explicitTargetId: targetId)
+
+        case .killPlayer(let targetId):
+            return handleKillPlayer(playerId: playerId, targetId: targetId)
+
+        case .ringBell:
+            return handleRingBell(playerId: playerId, isFinalVote: false)
+
+        case .sendBlackmail(let targetId, let message):
+            return handleBlackmail(playerId: playerId, targetId: targetId, message: message)
+
+        case .demandWithLeverage(let cardId, let demandText, let demandItemTransfer):
+            return handleDemandWithLeverage(playerId: playerId, cardId: cardId, demandText: demandText, demandItemTransfer: demandItemTransfer)
+
+        case .respondBlackmailOffer(let offerId, let accept):
+            return handleRespondBlackmailOffer(playerId: playerId, offerId: offerId, accept: accept)
+
+        case .tearLeverageCard(let cardId):
+            return handleTearLeverageCard(playerId: playerId, cardId: cardId)
+
+        case .presentLeverageCard(let cardId, let slogan):
+            return handlePresentLeverageCard(playerId: playerId, cardId: cardId, slogan: slogan)
+
+        case .proposePact(let targetId):
+            return handleProposePact(playerId: playerId, targetId: targetId)
+
+        case .respondPact(let pactId, let accept):
+            return handleRespondPact(playerId: playerId, pactId: pactId, accept: accept)
+
+        case .struggleLastBreath:
+            return handleStruggleLastBreath(playerId: playerId)
+
+        case .presentEvidence(let itemId, let targetId, let slogan):
+            return handlePresentEvidence(playerId: playerId, itemId: itemId, targetId: targetId, slogan: slogan)
+
+        case .objectEvidence(let presentedId, let counterItemId, let slogan):
+            return handleObjectEvidence(playerId: playerId, presentedId: presentedId, counterItemId: counterItemId, slogan: slogan)
+
+        case .detectiveSearch(let targetId):
+            return handleDetectiveSearch(playerId: playerId, targetId: targetId)
+
+        case .voteImpeachDetective:
+            return handleImpeach(playerId: playerId)
+
+        case .castVote(let targetId):
+            return handleCastVote(playerId: playerId, targetId: targetId)
+
+        case .ghostHaunt(let fixtureId):
+            return handleGhostHaunt(playerId: playerId, fixtureId: fixtureId)
+        }
+    }
+
+    // MARK: - Simulation Tick (20 Hz)
+
+    public func tick(dt: Double) {
+        seq += 1
+        guard phase != .lobby && phase != .replaySummary else { return }
+
+        matchTime += dt
+        if phaseTimer > 0 { phaseTimer = max(0, phaseTimer - dt) }
+
+        if let end = announcementEndsAt as Double?, matchTime >= end {
+            activeAnnouncement = nil
+        }
+
+        // Door lock auto-expirations
+        for (id, var door) in doors {
+            if let exp = door.lockExpiresAt, matchTime >= exp {
+                door.isLocked = false
+                door.lockExpiresAt = nil
+                doors[id] = door
+            }
+        }
+
+        // Blackout & Lightning flashes
+        if isBlackout {
+            if matchTime >= blackoutEndsAt {
+                isBlackout = false
+                isLightningFlash = false
+                pendingLightningTimes.removeAll()
+                announce("啪！山庄备用电源恢复，灯光重新亮起！")
+            } else {
+                if let nextFlash = pendingLightningTimes.first, matchTime >= nextFlash {
+                    pendingLightningTimes.removeFirst()
+                    isLightningFlash = true
+                    lightningTimer = 0.25
+                    recordHighlight(kind: "lightning", actor: nil, target: nil, item: nil, x: scenario.map.worldWidth * 0.5, y: scenario.map.worldHeight * 0.5)
+                }
+                if isLightningFlash {
+                    lightningTimer -= dt
+                    if lightningTimer <= 0 {
+                        isLightningFlash = false
+                    }
+                }
+            }
+        }
+
+        // Record replay snapshots every 0.5s
+        if matchTime - lastReplayFrameTime >= 0.5 {
+            lastReplayFrameTime = matchTime
+            recordReplayFrame()
+        }
+
+        // Clean up expired last-breath windows
+        for (vid, lb) in lastBreathSessions where matchTime >= lb.expiresAt {
+            lastBreathSessions.removeValue(forKey: vid)
+        }
+
+        if phase == .freeRoam {
+            advanceActiveTasks(dt: dt)
+        }
+
+        switch phase {
+        case .introElectDetective:
+            if phaseTimer <= 0 {
+                finalizeDetectiveElection()
+            }
+
+        case .freeRoam:
+            checkScheduledEvents()
+            if phaseTimer <= 0 {
+                announce("警笛声响起！天亮前只剩最后一次圆桌庭审！")
+                _ = handleRingBell(playerId: playerOrder.first ?? "", isFinalVote: true, force: true)
+            }
+
+        case .roundtable:
+            if let rt = roundtable, matchTime >= rt.phaseEndsAt {
+                finalizeRoundtableVote()
+            }
+
+        case .lobby, .replaySummary:
+            break
+        }
+    }
+
+    // MARK: - Snapshot Generation (Anti-Cheat Visibility Filtered)
+
+    /// Physical tell shown over someone you can see, while they are channeling. Not their task title.
+    private func witnessedAct(for actor: PlayerState) -> String? {
+        guard actor.status == .alive,
+              let session = activeTaskSessions[actor.id],
+              session.isActivelyChanneling,
+              let phrase = actor.assignedObjective?.looksSuspiciousBecause,
+              !phrase.isEmpty else {
+            return nil
+        }
+        return phrase
+    }
+
+    public func snapshot(for recipientId: String) -> GameSnapshot {
+        let recipient = players[recipientId]
+        let isOmniView = (phase == .lobby || phase == .introElectDetective || phase == .roundtable || phase == .replaySummary || recipient?.status == .dead || recipient?.status == .jailed)
+        let visionRadius: Double = isBlackout ? (isLightningFlash ? 1800 : 138) : 310
+        let origin = recipient.map { Point2D(x: $0.x, y: $0.y) } ?? scenario.map.roundtableAnchor
+
+        // Visible players
+        var playerViews: [PlayerView] = []
+        var silhouettes: [SilhouetteBlip] = []
+
+        for pid in playerOrder {
+            guard let p = players[pid] else { continue }
+            let isSelf = (pid == recipientId)
+            let pPos = Point2D(x: p.x, y: p.y)
+            let hasLOS = isOmniView || isSelf || VisibilitySystem.hasLineOfSight(
+                from: origin, to: pPos, maxRadius: visionRadius, walls: walls
+            )
+            let carried = items.values.filter { $0.location == .player(playerId: pid) }.map(\.id).sorted()
+
+            if isBlackout && isLightningFlash && !isSelf && p.status == .alive && !isOmniView {
+                // During lightning flash reveal anonymous silhouettes only!
+                silhouettes.append(SilhouetteBlip(
+                    x: p.x,
+                    y: p.y,
+                    carryingItem: carried.contains(where: { items[$0]?.tags.contains("bloody") == true || items[$0]?.tags.contains("stolenCandidate") == true }),
+                    facingRight: cos(p.facingAngle) >= 0
+                ))
+            }
+
+            if hasLOS || isSelf || p.status != .alive {
+                let panicking = (activeTaskSessions[pid]?.isPausedByWitness == true)
+                playerViews.append(PlayerView(
+                    id: p.id,
+                    displayName: p.displayName,
+                    roleId: p.roleId,
+                    isBot: p.isBot,
+                    isHost: p.isHost,
+                    isDetective: p.isDetective,
+                    isKillerRevealed: (isSelf && p.isKiller) || phase == .replaySummary,
+                    status: p.status,
+                    x: p.x,
+                    y: p.y,
+                    facingAngle: p.facingAngle,
+                    roomId: p.roomId,
+                    shoeType: p.shoeType,
+                    stains: Array(p.stains).sorted { $0.rawValue < $1.rawValue },
+                    isHidden: p.hidingInContainerId != nil,
+                    isPanicking: panicking,
+                    hidingInContainerId: isSelf ? p.hidingInContainerId : nil,
+                    score: p.score,
+                    assignedObjective: (isSelf || phase == .replaySummary) ? p.assignedObjective : nil,
+                    objectiveCompleted: p.objectiveCompleted,
+                    visibleAct: isSelf ? nil : witnessedAct(for: p),
+                    carriedItemIds: (isSelf || phase == .replaySummary || (roundtable != nil && items.values.contains { $0.location == .player(playerId: pid) && $0.isEvidenceRevealed })) ? carried : []
+                ))
+            } else {
+                // In roundtable/lobby we always include all players; during freeRoam keep minimal roster entry off-screen hidden
+                playerViews.append(PlayerView(
+                    id: p.id,
+                    displayName: p.displayName,
+                    roleId: p.roleId,
+                    isBot: p.isBot,
+                    isHost: p.isHost,
+                    isDetective: p.isDetective,
+                    isKillerRevealed: false,
+                    status: p.status,
+                    x: -999,
+                    y: -999,
+                    facingAngle: 0,
+                    roomId: "unknown",
+                    shoeType: p.shoeType,
+                    stains: [],
+                    isHidden: true,
+                    isPanicking: false,
+                    hidingInContainerId: nil,
+                    score: 0,
+                    assignedObjective: nil,
+                    objectiveCompleted: false,
+                    visibleAct: nil,
+                    carriedItemIds: []
+                ))
+            }
+        }
+
+        // Visible items (always include self inventory + revealed evidence + floor items inside LOS)
+        let visibleItems: [EvidenceItem] = items.values.filter { item in
+            if phase == .replaySummary || phase == .roundtable { return item.isEvidenceRevealed || item.location == .player(playerId: recipientId) || isFloorItem(item) }
+            switch item.location {
+            case .player(let pid):
+                return pid == recipientId || item.isEvidenceRevealed
+            case .floor(_, let ix, let iy):
+                return isOmniView || VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: ix, y: iy), maxRadius: visionRadius, walls: walls)
+            case .container(let cid):
+                guard let c = scenario.map.containers.first(where: { $0.id == cid }) else { return false }
+                return isOmniView || origin.distance(to: Point2D(x: c.x, y: c.y)) <= interactRange + 20
+            case .destroyed:
+                return item.isEvidenceRevealed
+            }
+        }.sorted { $0.id < $1.id }
+
+        let visibleDecals = decals.filter { d in
+            isOmniView || VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: d.x, y: d.y), maxRadius: visionRadius, walls: walls)
+        }
+
+        let myNotes = privateMessages.filter { $0.toPlayerId == recipientId || $0.fromPlayerId == recipientId }
+        let myLeverageCards = leverageCards.filter { card in
+            card.holderId == recipientId || card.isPresented || phase == .replaySummary
+        }
+        let myOffers = blackmailOffers.filter { $0.fromPlayerId == recipientId || $0.toPlayerId == recipientId }
+        let myPacts = secretPacts.filter { $0.proposerId == recipientId || $0.targetId == recipientId || phase == .replaySummary }
+        let myLastBreath = lastBreathSessions[recipientId].flatMap { $0.expiresAt > matchTime ? $0 : nil }
+
+        let killerTip: String? = (recipient?.isKiller == true)
+            ? "你是真凶！擦掉书房血迹，把「银柄拆信刀」塞进别人包里或房间，带节奏投出替罪羊！"
+            : nil
+
+        let myGuidance: ObjectiveGuidance? = (phase == .freeRoam && recipient?.status == .alive) ? resolveGuidance(for: recipientId) : nil
+        let myProgress: ActiveTaskProgress? = {
+            guard phase == .freeRoam, let s = activeTaskSessions[recipientId], recipient?.objectiveCompleted == false else { return nil }
+            return ActiveTaskProgress(
+                objectiveId: s.objectiveId,
+                title: s.title,
+                progress: min(1.0, max(0.0, s.progress)),
+                isActivelyChanneling: s.isActivelyChanneling,
+                isPausedByWitness: s.isPausedByWitness,
+                witnessCount: s.witnessCount,
+                targetX: s.targetX,
+                targetY: s.targetY
+            )
+        }()
+
+        let remTime: Double
+        if let rt = roundtable, phase == .roundtable {
+            remTime = max(0, rt.phaseEndsAt - matchTime)
+        } else {
+            remTime = phaseTimer
+        }
+
+        return GameSnapshot(
+            seq: seq,
+            scenarioId: scenario.id,
+            phase: phase,
+            matchTime: matchTime,
+            displayedClockTime: matchTime + clockOffsetSec,
+            remainingPhaseTime: remTime,
+            clockOffsetSec: clockOffsetSec,
+            isBlackout: isBlackout,
+            isLightningFlash: isLightningFlash,
+            activeAnnouncement: activeAnnouncement,
+            recipientPlayerId: recipientId,
+            players: playerViews,
+            items: visibleItems,
+            doors: scenario.map.doors.compactMap { doors[$0.id] },
+            decals: visibleDecals,
+            silhouettes: silhouettes,
+            roundtable: roundtable,
+            privateMessages: myNotes,
+            leverageCards: myLeverageCards,
+            blackmailOffers: myOffers,
+            secretPacts: myPacts,
+            lastBreath: myLastBreath,
+            detectiveVotes: detectiveVotes,
+            killerSecretTip: killerTip,
+            taskGuidance: myGuidance,
+            activeTaskProgress: myProgress,
+            replay: phase == .replaySummary ? lastReplay : nil,
+            feedMessages: Array(feedMessages.suffix(8))
+        )
+    }
+
+    // MARK: - Setup & Reset
+
+    private static func buildInitialEntities(from scenario: ScenarioPack) -> (
+        items: [String: EvidenceItem],
+        doors: [String: DoorState],
+        decals: [DecalRecord],
+        nextDecalID: Int
+    ) {
+        var items: [String: EvidenceItem] = [:]
+        for def in scenario.meta.items {
+            let loc: ItemLocation
+            switch def.initialLocation {
+            case .floor(let rid, let x, let y):
+                loc = .floor(roomId: rid, x: x, y: y)
+            case .container(let cid):
+                loc = .container(containerId: cid)
+            case .playerRole:
+                loc = .floor(roomId: scenario.meta.victim.roomId, x: scenario.meta.victim.x, y: scenario.meta.victim.y)
+            }
+            items[def.id] = EvidenceItem(
+                id: def.id,
+                name: def.name,
+                description: def.description,
+                kind: def.kind,
+                location: loc,
+                tags: Set(def.tags),
+                trueOwnerId: def.trueOwnerId,
+                lastTouchedBy: nil,
+                colorHex: def.colorHex
+            )
+        }
+
+        var doors: [String: DoorState] = [:]
+        for d in scenario.map.doors {
+            doors[d.id] = DoorState(id: d.id, isLocked: d.initiallyLocked, lockExpiresAt: nil)
+        }
+
+        var decals: [DecalRecord] = []
+        var nextID = 1
+        for d in scenario.meta.initialDecals {
+            decals.append(DecalRecord(
+                id: nextID, x: d.x, y: d.y, angle: 0,
+                colorHex: d.colorHex, shoeType: d.shoeType, kind: d.kind, opacity: 1.0, createdAt: 0
+            ))
+            nextID += 1
+        }
+        return (items, doors, decals, nextID)
+    }
+
+    private func resetWorldEntities() {
+        let built = Self.buildInitialEntities(from: scenario)
+        items = built.items
+        doors = built.doors
+        decals = built.decals
+        nextDecalID = built.nextDecalID
+    }
+
+    private func resetToLobby() -> CommandOutcome {
+        phase = .lobby
+        matchTime = 0
+        phaseTimer = 0
+        clockOffsetSec = 0
+        isBlackout = false
+        isLightningFlash = false
+        pendingLightningTimes.removeAll()
+        triggeredEventIDs.removeAll()
+        detectiveVotes.removeAll()
+        roundtable = nil
+        privateMessages.removeAll()
+        leverageCards.removeAll()
+        blackmailOffers.removeAll()
+        secretPacts.removeAll()
+        lastBreathSessions.removeAll()
+        lastPhotoTime.removeAll()
+        activeTaskSessions.removeAll()
+        replayFrames.removeAll()
+        replayHighlights.removeAll()
+        lastReplay = nil
+        lastReplayFrameTime = -10
+        resetWorldEntities()
+
+        // Remove bots on return to lobby so fresh humans can join
+        let humans = playerOrder.filter { players[$0]?.isBot == false }
+        playerOrder = humans
+        var kept: [String: PlayerState] = [:]
+        for (idx, pid) in humans.enumerated() {
+            guard var p = players[pid] else { continue }
+            let role = scenario.meta.roles[idx % scenario.meta.roles.count]
+            let spawn = scenario.map.spawnPoints[idx % max(1, scenario.map.spawnPoints.count)]
+            p.roleId = role.id
+            p.isKiller = false
+            p.isDetective = false
+            p.status = .alive
+            p.x = spawn.x
+            p.y = spawn.y
+            p.roomId = spawn.roomId
+            p.shoeType = role.shoeType
+            p.stains = Set(role.startingStains)
+            p.hidingInContainerId = nil
+            p.objectiveCompleted = false
+            p.score = 0
+            p.stats = PlayerStats()
+            kept[pid] = p
+        }
+        players = kept
+        pushFeed("已返回大厅，等待下一局开始。")
+        return CommandOutcome(accepted: true)
+    }
+
+    private func startMatch(requestedBy: String, fillWithBots: Bool) -> CommandOutcome {
+        guard phase == .lobby else { return CommandOutcome(accepted: false, message: "对局已在进行中") }
+        guard !playerOrder.isEmpty else { return CommandOutcome(accepted: false, message: "至少需要 1 名玩家") }
+
+        if fillWithBots {
+            var botIdx = 0
+            while playerOrder.count < scenario.meta.idealPlayers {
+                let botId = "bot_\(botIdx + 1)"
+                if players[botId] == nil {
+                    let bName = "[AI] \(botNamesPool[botIdx % botNamesPool.count])"
+                    registerPlayer(id: botId, displayName: bName, isHost: false, isBot: true)
+                }
+                botIdx += 1
+            }
+        }
+
+        guard playerOrder.count >= scenario.meta.minPlayers else {
+            return CommandOutcome(accepted: false, message: "人数不足（至少 \(scenario.meta.minPlayers) 人）")
+        }
+
+        resetWorldEntities()
+        matchTime = 0
+        clockOffsetSec = 0
+        isBlackout = false
+        isLightningFlash = false
+        pendingLightningTimes.removeAll()
+        triggeredEventIDs.removeAll()
+        detectiveVotes.removeAll()
+        roundtable = nil
+        privateMessages.removeAll()
+        leverageCards.removeAll()
+        blackmailOffers.removeAll()
+        secretPacts.removeAll()
+        lastBreathSessions.removeAll()
+        lastPhotoTime.removeAll()
+        activeTaskSessions.removeAll()
+        replayFrames.removeAll()
+        replayHighlights.removeAll()
+        lastReplay = nil
+        lastReplayFrameTime = -10
+
+        // Each person plays one character: that character's own errand, starting in that character's room.
+        let shuffledRoles = scenario.meta.roles.shuffled()
+        for (idx, pid) in playerOrder.enumerated() {
+            guard var p = players[pid] else { continue }
+            let role = shuffledRoles[idx % shuffledRoles.count]
+            p.roleId = role.id
+            p.isKiller = false
+            p.isDetective = false
+            p.status = .alive
+            p.x = role.spawnX
+            p.y = role.spawnY
+            p.roomId = role.spawnRoomId
+            p.shoeType = role.shoeType
+            p.stains = Set(role.startingStains)
+            p.hidingInContainerId = nil
+            p.assignedObjective = role.secretObjective
+            p.objectiveCompleted = false
+            p.footprintCharge = 0
+            p.score = 0
+            p.stats = PlayerStats()
+            players[pid] = p
+        }
+
+        // Assign playerRole starting items
+        for def in scenario.meta.items {
+            if case .playerRole(let rid) = def.initialLocation,
+               let owner = players.values.first(where: { $0.roleId == rid }),
+               var item = items[def.id] {
+                item.location = .player(playerId: owner.id)
+                item.lastTouchedBy = owner.id
+                items[def.id] = item
+            }
+        }
+
+        // Assign Killer(s) randomly & give them subtle bloodSleeve stain initially!
+        let killerIDs = Array(playerOrder.shuffled().prefix(scenario.meta.killerCount))
+        for kid in killerIDs {
+            if var k = players[kid] {
+                k.isKiller = true
+                k.stains.insert(.bloodSleeve)
+                k.footprintCharge = 5
+                k.footprintColorHex = "#9E1B1B"
+                players[kid] = k
+            }
+        }
+
+        phase = .introElectDetective
+        phaseTimer = scenario.meta.introDurationSec
+        announce("雷声炸响！维克多倒在书房血泊中！请先投票推举一名「主查侦探」！")
+        pushFeed("第一幕开始：请大家投票推举主查侦探。")
+        recordReplayFrame()
+        return CommandOutcome(accepted: true)
+    }
+
+    // MARK: - Action Handlers
+
+    private func handleVoteDetective(voterId: String, targetId: String) -> CommandOutcome {
+        guard phase == .introElectDetective else { return CommandOutcome(accepted: false, message: "当前不是推举阶段") }
+        guard players[voterId] != nil, players[targetId] != nil else { return CommandOutcome(accepted: false) }
+        detectiveVotes[voterId] = targetId
+        if detectiveVotes.count >= playerOrder.count {
+            finalizeDetectiveElection()
+        }
+        return CommandOutcome(accepted: true)
+    }
+
+    private func finalizeDetectiveElection() {
+        var counts: [String: Int] = [:]
+        for (_, tid) in detectiveVotes {
+            counts[tid, default: 0] += 1
+        }
+        let maxVotes = counts.values.max() ?? 0
+        let tied = counts.filter { $0.value == maxVotes }.map(\.key)
+        let chosen = tied.randomElement() ?? playerOrder.randomElement()!
+
+        for pid in playerOrder {
+            if var p = players[pid] {
+                p.isDetective = (pid == chosen)
+                if pid == chosen { p.stats.wasDetective = true }
+                players[pid] = p
+            }
+        }
+        phase = .freeRoam
+        phaseTimer = scenario.meta.matchDurationSec
+        let name = players[chosen]?.displayName ?? "神秘人"
+        announce("「\(name)」接过了铜徽章成为主查侦探！自由调查开始！")
+        pushFeed("\(name) 当选为主查侦探（拥有强行搜身权）。")
+    }
+
+    private func handleMove(playerId: String, dx: Double, dy: Double) -> CommandOutcome {
+        guard phase == .freeRoam else {
+            GameLogger.shared.warn("ENGINE", "move被拒(\(playerId)): 当前阶段=\(phase.rawValue)")
+            return CommandOutcome(accepted: false, message: "当前阶段不可移动")
+        }
+        guard var p = players[playerId], p.status == .alive, p.hidingInContainerId == nil else {
+            let statusStr = players[playerId]?.status.rawValue ?? "missing"
+            let hidingStr = players[playerId]?.hidingInContainerId ?? "nil"
+            GameLogger.shared.warn("ENGINE", "move被拒(\(playerId)): status=\(statusStr) hiding=\(hidingStr)")
+            return CommandOutcome(accepted: false)
+        }
+        let len = hypot(dx, dy)
+        guard len > 0.001 else { return CommandOutcome(accepted: true) }
+        let nx = dx / max(1.0, len)
+        let ny = dy / max(1.0, len)
+        let stepDist = moveSpeed * 0.05 // 20 Hz step
+        let targetX = clamp(p.x + nx * stepDist, min: 36, max: scenario.map.worldWidth - 36)
+        let targetY = clamp(p.y + ny * stepDist, min: 36, max: scenario.map.worldHeight - 36)
+        return applyPlayerPosition(&p, newX: targetX, newY: targetY, facingAngle: atan2(ny, nx))
+    }
+
+    private func handleSetPosition(playerId: String, x: Double, y: Double, facingAngle: Double) -> CommandOutcome {
+        guard phase == .freeRoam else { return CommandOutcome(accepted: false) }
+        guard var p = players[playerId], p.status == .alive, p.hidingInContainerId == nil else {
+            return CommandOutcome(accepted: false)
+        }
+        // Anti-teleport clamp
+        let dist = hypot(x - p.x, y - p.y)
+        let maxStep = 28.0
+        let finalX: Double
+        let finalY: Double
+        if dist > maxStep {
+            let ratio = maxStep / dist
+            finalX = p.x + (x - p.x) * ratio
+            finalY = p.y + (y - p.y) * ratio
+        } else {
+            finalX = x
+            finalY = y
+        }
+        return applyPlayerPosition(&p, newX: finalX, newY: finalY, facingAngle: facingAngle)
+    }
+
+    private func applyPlayerPosition(_ p: inout PlayerState, newX: Double, newY: Double, facingAngle: Double) -> CommandOutcome {
+        let clampedX = clamp(newX, min: 48, max: scenario.map.worldWidth - 48)
+        let clampedY = clamp(newY, min: 48, max: scenario.map.worldHeight - 48)
+
+        // Check locked doors blocking cross-room movement
+        let oldPos = Point2D(x: p.x, y: p.y)
+        let candidatePos = Point2D(x: clampedX, y: clampedY)
+        if !canPassDoorsAndWalls(from: oldPos, to: candidatePos) {
+            // Try sliding on X or Y axis
+            let tryX = Point2D(x: clampedX, y: p.y)
+            let tryY = Point2D(x: p.x, y: clampedY)
+            if canPassDoorsAndWalls(from: oldPos, to: tryX) {
+                p.x = tryX.x
+            } else if canPassDoorsAndWalls(from: oldPos, to: tryY) {
+                p.y = tryY.y
+            } else {
+                p.facingAngle = facingAngle
+                players[p.id] = p
+                return CommandOutcome(accepted: true)
+            }
+        } else {
+            p.x = clampedX
+            p.y = clampedY
+        }
+
+        p.facingAngle = facingAngle
+        if let room = findRoom(at: Point2D(x: p.x, y: p.y)) {
+            p.roomId = room.id
+        }
+
+        // Check stepping in blood / powder / wine puddles
+        for d in decals where (d.kind == "bloodPool" || d.kind == "powder" || d.kind == "wine") {
+            if hypot(p.x - d.x, p.y - d.y) < 22 {
+                p.footprintCharge = 6
+                p.footprintColorHex = d.colorHex
+            }
+        }
+
+        // Drop footprint decal every 26px while charged
+        if p.footprintCharge > 0 && p.lastFootprintPos.distance(to: Point2D(x: p.x, y: p.y)) >= 26 {
+            let opacity = max(0.28, Double(p.footprintCharge) / 6.0)
+            appendDecal(DecalRecord(
+                id: nextDecalID,
+                x: p.x,
+                y: p.y,
+                angle: p.facingAngle,
+                colorHex: p.footprintColorHex,
+                shoeType: p.shoeType,
+                kind: "footprint",
+                opacity: opacity,
+                createdAt: matchTime
+            ))
+            p.footprintCharge -= 1
+            p.lastFootprintPos = Point2D(x: p.x, y: p.y)
+        }
+
+        players[p.id] = p
+        return CommandOutcome(accepted: true)
+    }
+
+    private func canPassDoorsAndWalls(from a: Point2D, to b: Point2D) -> Bool {
+        // Must land inside a room OR inside an unlocked doorway (generous margin so doors never snag)
+        let targetRoom = findRoom(at: b)
+        let inUnlockedDoor = scenario.map.doors.contains { d in
+            let locked = doors[d.id]?.isLocked ?? false
+            if locked { return false }
+            let halfW = d.isHorizontal ? d.width * 0.58 : d.width * 0.90
+            let halfH = d.isHorizontal ? d.height * 0.90 : d.height * 0.58
+            return abs(b.x - d.x) <= halfW && abs(b.y - d.y) <= halfH
+        }
+        if targetRoom == nil && !inUnlockedDoor { return false }
+
+        // Block crossing a locked door segment
+        for d in scenario.map.doors {
+            if doors[d.id]?.isLocked == true {
+                if abs(b.x - d.x) <= d.width * 0.65 && abs(b.y - d.y) <= d.height * 0.85 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func handleToggleDoor(playerId: String, doorId: String, lock: Bool) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let dDef = scenario.map.doors.first(where: { $0.id == doorId }), var dState = doors[doorId] else {
+            return CommandOutcome(accepted: false, message: "门不存在")
+        }
+        guard hypot(p.x - dDef.x, p.y - dDef.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离门太远")
+        }
+        dState.isLocked = lock
+        dState.lockExpiresAt = lock ? (matchTime + 15.0) : nil
+        doors[doorId] = dState
+        bumpAction(playerId)
+        pushFeed("\(p.displayName) \(lock ? "反锁" : "打开")了\(dDef.name)")
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handlePickupItem(playerId: String, itemId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], case .floor(_, let ix, let iy) = item.location else {
+            return CommandOutcome(accepted: false, message: "物品不在地上或已被拿走")
+        }
+        guard hypot(p.x - ix, p.y - iy) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离物品太远")
+        }
+        item.location = .player(playerId: playerId)
+        item.lastTouchedBy = playerId
+        items[itemId] = item
+        if item.tags.contains("bloody") {
+            addStain(.bloodSleeve, to: playerId)
+        }
+        bumpAction(playerId)
+        recordHighlight(kind: "pickup", actor: p.displayName, target: nil, item: item.name, x: p.x, y: p.y)
+        return CommandOutcome(accepted: true, message: "捡起了「\(item.name)」")
+    }
+
+    private func handleDropItem(playerId: String, itemId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false)
+        }
+        item.location = .floor(roomId: p.roomId, x: p.x, y: p.y)
+        item.lastTouchedBy = playerId
+        items[itemId] = item
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleStashItem(playerId: String, itemId: String, containerId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false, message: "你身上没有这件物品")
+        }
+        guard let c = scenario.map.containers.first(where: { $0.id == containerId }) else {
+            return CommandOutcome(accepted: false, message: "容器不存在")
+        }
+        guard hypot(p.x - c.x, p.y - c.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离容器太远")
+        }
+        item.location = .container(containerId: containerId)
+        item.lastTouchedBy = playerId
+        items[itemId] = item
+        bumpPlant(playerId)
+        recordHighlight(kind: "plant", actor: p.displayName, target: c.name, item: item.name, x: c.x, y: c.y)
+        checkObjectiveCompletion(for: playerId, action: .stashItemInContainer, itemId: itemId, containerId: containerId)
+        checkObjectiveCompletion(for: playerId, action: .plantItemElsewhere, itemId: itemId, containerId: containerId)
+        return CommandOutcome(accepted: true, message: "已把「\(item.name)」塞进\(c.name)")
+    }
+
+    private func handleTakeItem(playerId: String, itemId: String, containerId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], item.location == .container(containerId: containerId) else {
+            return CommandOutcome(accepted: false, message: "容器里没有这件物品")
+        }
+        guard let c = scenario.map.containers.first(where: { $0.id == containerId }) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard hypot(p.x - c.x, p.y - c.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离容器太远")
+        }
+        item.location = .player(playerId: playerId)
+        item.lastTouchedBy = playerId
+        items[itemId] = item
+        bumpAction(playerId)
+        recordHighlight(kind: "pickup", actor: p.displayName, target: c.name, item: item.name, x: c.x, y: c.y)
+        return CommandOutcome(accepted: true, message: "从\(c.name)取出了「\(item.name)」")
+    }
+
+    private func handlePlantOnPlayer(playerId: String, itemId: String, targetId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let actor = players[playerId], let target = players[targetId],
+              actor.status == .alive, target.status == .alive, playerId != targetId else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false, message: "你身上没有这件物品")
+        }
+        guard hypot(actor.x - target.x, actor.y - target.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离对方太远，够不着口袋")
+        }
+        // Atomic pocket plant!
+        item.location = .player(playerId: targetId)
+        item.lastTouchedBy = playerId
+        item.tags.insert("planted")
+        items[itemId] = item
+        bumpPlant(playerId)
+        recordHighlight(kind: "plant", actor: actor.displayName, target: "\(target.displayName)的口袋", item: item.name, x: target.x, y: target.y)
+        checkObjectiveCompletion(for: playerId, action: .plantItemElsewhere, itemId: itemId)
+        return CommandOutcome(accepted: true, message: "已悄悄把「\(item.name)」塞进\(target.displayName)的口袋！")
+    }
+
+    private func handleBurnItem(playerId: String, itemId: String, fixtureId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false, message: "你身上没有这件物品")
+        }
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "fireplace" }) else {
+            return CommandOutcome(accepted: false, message: "这里不是壁炉/灶台")
+        }
+        guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离壁炉太远")
+        }
+        item.location = .destroyed
+        item.tags.insert("burned")
+        item.lastTouchedBy = playerId
+        items[itemId] = item
+        addStain(.sootSmoke, to: playerId)
+        bumpAction(playerId)
+        recordHighlight(kind: "burn", actor: p.displayName, target: f.name, item: item.name, x: f.x, y: f.y)
+        checkObjectiveCompletion(for: playerId, action: .burnItem, itemId: itemId, fixtureId: fixtureId)
+        return CommandOutcome(accepted: true, message: "「\(item.name)」烧成灰了，但你头顶冒起了黑烟！")
+    }
+
+    private func handleDeliverItem(playerId: String, itemId: String, fixtureId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId }) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离目标太远")
+        }
+        var mutableItem = item
+        mutableItem.tags.insert("tampered")
+        items[itemId] = mutableItem
+        bumpAction(playerId)
+        checkObjectiveCompletion(for: playerId, action: .deliverItemToFixture, itemId: itemId, fixtureId: fixtureId)
+        return CommandOutcome(accepted: true, message: "已完成盖印操作！")
+    }
+
+    private func handleWipeDecal(playerId: String, decalId: Int) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let idx = decals.firstIndex(where: { $0.id == decalId }) else {
+            return CommandOutcome(accepted: false)
+        }
+        let d = decals[idx]
+        guard hypot(p.x - d.x, p.y - d.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离污渍太远")
+        }
+        decals.remove(at: idx)
+        if var mutP = players[playerId] {
+            mutP.stats.wipesCount += 1
+            mutP.stats.actionsCount += 1
+            players[playerId] = mutP
+        }
+        recordHighlight(kind: "wipe", actor: p.displayName, target: nil, item: nil, x: d.x, y: d.y)
+        checkObjectiveCompletion(for: playerId, action: .wipeAnyDecal)
+        return CommandOutcome(accepted: true, message: "已擦掉地上的痕迹！")
+    }
+
+    private func handleWipeSelfBlood(playerId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        p.stains.remove(.bloodSleeve)
+        p.stains.remove(.sootSmoke)
+        p.stats.wipesCount += 1
+        p.stats.actionsCount += 1
+        players[playerId] = p
+        for (id, var item) in items where item.location == .player(playerId: playerId) {
+            if item.tags.contains("bloody") {
+                item.tags.remove("bloody")
+                item.tags.insert("wiped")
+                items[id] = item
+            }
+        }
+        return CommandOutcome(accepted: true, message: "你慌忙擦干净了袖口和凶器上的血迹。")
+    }
+
+    private func handleToggleHide(playerId: String, containerId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        if p.hidingInContainerId != nil {
+            p.hidingInContainerId = nil
+            players[playerId] = p
+            return CommandOutcome(accepted: true, message: "已钻出躲藏点")
+        }
+        guard let c = scenario.map.containers.first(where: { $0.id == containerId && $0.canHidePlayer }) else {
+            return CommandOutcome(accepted: false, message: "这个容器不能躲人")
+        }
+        guard hypot(p.x - c.x, p.y - c.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离柜子太远")
+        }
+        p.hidingInContainerId = containerId
+        p.x = c.x
+        p.y = c.y
+        p.stats.actionsCount += 1
+        players[playerId] = p
+        return CommandOutcome(accepted: true, message: "已躲进\(c.name)")
+    }
+
+    private func handleSwapShoes(playerId: String, fixtureId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "shoeRack" }),
+              let rawShoe = f.payload, let newShoe = ShoeType(rawValue: rawShoe) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离鞋架太远")
+        }
+        p.shoeType = newShoe
+        p.stats.actionsCount += 1
+        players[playerId] = p
+        recordHighlight(kind: "swapShoes", actor: p.displayName, target: newShoe.displayName, item: nil, x: f.x, y: f.y)
+        checkObjectiveCompletion(for: playerId, action: .swapShoes, fixtureId: fixtureId)
+        return CommandOutcome(accepted: true, message: "已换上「\(newShoe.displayName)」，脚印形状已改变！")
+    }
+
+    private func handleTamperClock(playerId: String, fixtureId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "clock" }) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离挂钟太远")
+        }
+        clockOffsetSec -= 1800 // -30 min
+        bumpAction(playerId)
+        recordHighlight(kind: "tamperClock", actor: p.displayName, target: nil, item: nil, x: f.x, y: f.y)
+        checkObjectiveCompletion(for: playerId, action: .tamperClock, fixtureId: fixtureId)
+        return CommandOutcome(accepted: true, message: "已将大挂钟拨慢 30 分钟！")
+    }
+
+    private func handleTogglePower(playerId: String, fixtureId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId] else {
+            return CommandOutcome(accepted: false)
+        }
+        // Alive players need proximity; jailed/ghosts can tamper cellar fusebox once per cooldown!
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "fusebox" }) else {
+            return CommandOutcome(accepted: false)
+        }
+        if p.status == .alive && hypot(p.x - f.x, p.y - f.y) > interactRange {
+            return CommandOutcome(accepted: false, message: "离电闸箱太远")
+        }
+        if !isBlackout {
+            triggerBlackout(duration: 18, headline: "有人偷偷拉断了总电闸！全屋瞬间漆黑！")
+            recordHighlight(kind: "blackout", actor: p.displayName, target: nil, item: nil, x: f.x, y: f.y)
+            checkObjectiveCompletion(for: playerId, action: .triggerBlackout, fixtureId: fixtureId)
+        } else {
+            isBlackout = false
+            isLightningFlash = false
+            pendingLightningTimes.removeAll()
+            announce("电闸已重新合上，灯光恢复！")
+        }
+        bumpAction(playerId)
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleFakeBlood(playerId: String, itemId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId), item.tags.contains("fakeBlood") else {
+            return CommandOutcome(accepted: false)
+        }
+        item.location = .destroyed
+        items[itemId] = item
+        appendDecal(DecalRecord(
+            id: nextDecalID, x: p.x, y: p.y, angle: 0,
+            colorHex: "#C62828", shoeType: .none, kind: "fakeBlood", opacity: 0.95, createdAt: matchTime
+        ))
+        addStain(.bloodSleeve, to: playerId)
+        announce("\(p.roomId) 传来一声惊叫，地上似乎溅了一滩血！")
+        return CommandOutcome(accepted: true, message: "假血包已摔爆，快演戏吧！")
+    }
+
+    // MARK: - Guided Task Execution & Witness Pause
+
+    public func resolveGuidance(for playerId: String) -> ObjectiveGuidance? {
+        guard let p = players[playerId], !p.objectiveCompleted,
+              let obj = p.assignedObjective ?? scenario.meta.roles.first(where: { $0.id == p.roleId })?.secretObjective else {
+            return nil
+        }
+
+        func roomName(_ rid: String) -> String {
+            scenario.map.rooms.first(where: { $0.id == rid })?.name ?? rid
+        }
+
+        // Helper for locating target item if it's still in a container or on the floor
+        func itemGuidance(_ itemId: String, stepPrefix: String) -> ObjectiveGuidance? {
+            guard let item = items[itemId] else { return nil }
+            switch item.location {
+            case .floor(let rid, let ix, let iy):
+                return ObjectiveGuidance(
+                    objectiveId: obj.id, title: obj.title,
+                    targetRoomId: rid, targetRoomName: roomName(rid),
+                    targetLabel: item.name, targetX: ix, targetY: iy,
+                    actionHint: "\(stepPrefix)按 [F] 拾取「\(item.name)」"
+                )
+            case .container(let cid):
+                guard let c = scenario.map.containers.first(where: { $0.id == cid }) else { return nil }
+                return ObjectiveGuidance(
+                    objectiveId: obj.id, title: obj.title,
+                    targetRoomId: c.roomId, targetRoomName: roomName(c.roomId),
+                    targetLabel: c.name, targetX: c.x, targetY: c.y,
+                    actionHint: "\(stepPrefix)按 [F] 从\(c.name)取出「\(item.name)」"
+                )
+            case .player(let pid):
+                if pid == playerId { return nil } // already held!
+                guard let holder = players[pid] else { return nil }
+                return ObjectiveGuidance(
+                    objectiveId: obj.id, title: obj.title,
+                    targetRoomId: holder.roomId, targetRoomName: roomName(holder.roomId),
+                    targetLabel: holder.displayName, targetX: holder.x, targetY: holder.y,
+                    actionHint: "「\(item.name)」在 \(holder.displayName) 手里"
+                )
+            case .destroyed:
+                return nil
+            }
+        }
+
+        switch obj.kind {
+        case .wipeAnyDecal:
+            let sorted = decals.sorted { hypot($0.x - p.x, $0.y - p.y) < hypot($1.x - p.x, $1.y - p.y) }
+            guard let target = sorted.first else { return nil }
+            let rid = findRoom(at: Point2D(x: target.x, y: target.y))?.id ?? "study"
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: rid, targetRoomName: roomName(rid),
+                targetLabel: "地上污渍", targetX: target.x, targetY: target.y,
+                actionHint: "按 [F] 擦掉痕迹（趁没人）"
+            )
+
+        case .tamperClock:
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "clock" })
+            guard let f else { return nil }
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
+                targetLabel: f.name, targetX: f.x, targetY: f.y,
+                actionHint: "按 [F] 拨慢大挂钟（趁没人）"
+            )
+
+        case .swapShoes:
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "shoeRack" })
+            guard let f else { return nil }
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
+                targetLabel: f.name, targetX: f.x, targetY: f.y,
+                actionHint: "按 [F] 偷换鞋子（趁没人）"
+            )
+
+        case .triggerBlackout:
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fusebox" })
+            guard let f else { return nil }
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
+                targetLabel: f.name, targetX: f.x, targetY: f.y,
+                actionHint: "按 [F] 拉断总电闸（趁没人）"
+            )
+
+        case .burnItem:
+            if let itemId = obj.targetItemId, items[itemId]?.location != .player(playerId: playerId),
+               let step1 = itemGuidance(itemId, stepPrefix: "第一步：") {
+                return step1
+            }
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fireplace" })
+            guard let f else { return nil }
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
+                targetLabel: f.name, targetX: f.x, targetY: f.y,
+                actionHint: "按 [F] 烧毁证物（趁没人）"
+            )
+
+        case .stashItemInContainer:
+            if let itemId = obj.targetItemId, items[itemId]?.location != .player(playerId: playerId),
+               let step1 = itemGuidance(itemId, stepPrefix: "第一步：") {
+                return step1
+            }
+            let c = scenario.map.containers.first(where: { $0.id == obj.targetContainerId }) ?? scenario.map.containers.first
+            guard let c else { return nil }
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: c.roomId, targetRoomName: roomName(c.roomId),
+                targetLabel: c.name, targetX: c.x, targetY: c.y,
+                actionHint: "按 [F] 塞进\(c.name)（趁没人）"
+            )
+
+        case .deliverItemToFixture:
+            let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "objectiveDesk" })
+            guard let f else { return nil }
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: f.roomId, targetRoomName: roomName(f.roomId),
+                targetLabel: f.name, targetX: f.x, targetY: f.y,
+                actionHint: "按 [F] 篡改盖印（趁没人）"
+            )
+
+        case .plantItemElsewhere:
+            let c = scenario.map.containers.first(where: { $0.id == obj.targetContainerId }) ?? scenario.map.containers.first(where: { $0.id == "doctor_bag" }) ?? scenario.map.containers.first
+            guard let c else { return nil }
+            return ObjectiveGuidance(
+                objectiveId: obj.id, title: obj.title,
+                targetRoomId: c.roomId, targetRoomName: roomName(c.roomId),
+                targetLabel: c.name, targetX: c.x, targetY: c.y,
+                actionHint: "按 [F] 偷塞脏证进\(c.name)（趁没人）"
+            )
+        }
+    }
+
+    private func witnessingPlayers(for actor: PlayerState) -> [PlayerState] {
+        var result: [PlayerState] = []
+        let actorPos = Point2D(x: actor.x, y: actor.y)
+        for (pid, other) in players where pid != actor.id && other.status == .alive && other.hidingInContainerId == nil {
+            let sameRoom = (other.roomId == actor.roomId)
+            let canSee = VisibilitySystem.hasLineOfSight(
+                from: Point2D(x: other.x, y: other.y),
+                to: actorPos,
+                maxRadius: isBlackout ? 125 : 260,
+                walls: walls
+            )
+            if sameRoom || canSee {
+                result.append(other)
+            }
+        }
+        return result
+    }
+
+    private func countWitnesses(for actor: PlayerState) -> Int {
+        witnessingPlayers(for: actor).count
+    }
+
+    private func issueLeverageCardsIfNeeded(for actor: PlayerState, session: TaskSession, witnesses: [PlayerState]) {
+        guard !witnesses.isEmpty else { return }
+        let roomName = scenario.map.rooms.first(where: { $0.id == actor.roomId })?.name ?? actor.roomId
+        let obj = actor.assignedObjective ?? scenario.meta.roles.first(where: { $0.id == actor.roleId })?.secretObjective
+        let suspiciousText = obj?.looksSuspiciousBecause ?? "正在案发现场鬼鬼祟祟"
+        let clockText = formatDisplayedClock()
+
+        for witness in witnesses {
+            let alreadyHas = leverageCards.contains {
+                $0.holderId == witness.id && $0.targetPlayerId == actor.id && $0.objectiveId == session.objectiveId && !$0.isTorn
+            }
+            guard !alreadyHas else { continue }
+            let card = LeverageCard(
+                id: "lev_\(UUID().uuidString.prefix(8))",
+                holderId: witness.id,
+                targetPlayerId: actor.id,
+                targetPlayerName: actor.displayName,
+                targetRoleId: actor.roleId,
+                targetStains: Array(actor.stains),
+                objectiveId: session.objectiveId,
+                roomName: roomName,
+                taskTitle: session.title,
+                looksSuspiciousBecause: suspiciousText,
+                clockTimeText: clockText,
+                createdAt: matchTime
+            )
+            leverageCards.append(card)
+            GameLogger.shared.info("LEVERAGE", "\(witness.displayName) 抓现行拿到 \(actor.displayName) 的把柄卡: \(roomName)·\(suspiciousText)")
+            pushFeed("📸 有人在\(roomName)撞见了可疑一幕……")
+            recordHighlight(kind: "blackmail", actor: witness.displayName, target: actor.displayName, item: "把柄卡(\(suspiciousText))", x: actor.x, y: actor.y)
+        }
+    }
+
+    private func formatDisplayedClock() -> String {
+        let total = 23 * 60 + 30 + Int((matchTime + clockOffsetSec) / 60.0)
+        let hh = ((total / 60) % 24 + 24) % 24
+        let mm = ((total % 60) + 60) % 60
+        return String(format: "%02d:%02d", hh, mm)
+    }
+
+    private func handleStartOrResumeTask(playerId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive, p.hidingInContainerId == nil else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let guidance = resolveGuidance(for: playerId) else {
+            return CommandOutcome(accepted: false, message: "当前没有可执行的任务目标")
+        }
+        let dist = hypot(p.x - guidance.targetX, p.y - guidance.targetY)
+        guard dist <= interactRange + 24 else {
+            return CommandOutcome(accepted: false, message: "请先跟随金色箭头前往「\(guidance.targetRoomName) · \(guidance.targetLabel)」")
+        }
+
+        // If step 1 is picking up the target item from floor or container, do it instantly!
+        if let obj = p.assignedObjective ?? scenario.meta.roles.first(where: { $0.id == p.roleId })?.secretObjective,
+           let itemId = obj.targetItemId,
+           let item = items[itemId],
+           item.location != .player(playerId: playerId),
+           (obj.kind == .burnItem || obj.kind == .stashItemInContainer) {
+            switch item.location {
+            case .floor:
+                return handlePickupItem(playerId: playerId, itemId: itemId)
+            case .container(let cid):
+                return handleTakeItem(playerId: playerId, itemId: itemId, containerId: cid)
+            default:
+                break
+            }
+        }
+
+        let witnesses = witnessingPlayers(for: p)
+        var session = activeTaskSessions[playerId] ?? TaskSession(
+            objectiveId: guidance.objectiveId,
+            title: guidance.title,
+            progress: 0.0,
+            durationSec: taskChannelDurationSec,
+            isActivelyChanneling: true,
+            isPausedByWitness: !witnesses.isEmpty,
+            witnessCount: witnesses.count,
+            targetX: guidance.targetX,
+            targetY: guidance.targetY
+        )
+        session.targetX = guidance.targetX
+        session.targetY = guidance.targetY
+        session.isActivelyChanneling = true
+        session.witnessCount = witnesses.count
+        session.isPausedByWitness = !witnesses.isEmpty
+
+        if !witnesses.isEmpty {
+            activeTaskSessions[playerId] = session
+            issueLeverageCardsIfNeeded(for: p, session: session, witnesses: witnesses)
+            return CommandOutcome(accepted: true, message: "⚠️ 旁边有人！任务暂停，对方拍下了现场照片！")
+        }
+
+        // Tactile tap-mashing boost! Every [F] tap pushes +26% progress immediately!
+        session.progress += 0.26
+        if session.progress >= 1.0 {
+            session.progress = 1.0
+            activeTaskSessions[playerId] = session
+            executeGuidedTaskCompletion(for: playerId)
+            activeTaskSessions.removeValue(forKey: playerId)
+            return CommandOutcome(accepted: true, message: "✅ 秘密任务已完成！")
+        }
+
+        activeTaskSessions[playerId] = session
+        let pct = Int(session.progress * 100)
+        return CommandOutcome(accepted: true, message: "快速执行中（\(pct)%）—— 连按 [F] 可加速完成！")
+    }
+
+    private func handleSnapPhoto(playerId: String, explicitTargetId: String?) -> CommandOutcome {
+        guard phase == .freeRoam, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        if let last = lastPhotoTime[playerId], matchTime - last < 8.0 {
+            return CommandOutcome(accepted: false, message: "相机胶卷装填中（8秒冷却）")
+        }
+        let actorPos = Point2D(x: actor.x, y: actor.y)
+        let target: PlayerState?
+        if let eid = explicitTargetId, let t = players[eid], t.status == .alive, t.id != playerId {
+            target = t
+        } else {
+            target = players.values
+                .filter { $0.id != playerId && $0.status == .alive && $0.hidingInContainerId == nil }
+                .filter { VisibilitySystem.hasLineOfSight(from: actorPos, to: Point2D(x: $0.x, y: $0.y), maxRadius: 260, walls: walls) }
+                .min { hypot($0.x - actor.x, $0.y - actor.y) < hypot($1.x - actor.x, $1.y - actor.y) }
+        }
+        guard let caught = target else {
+            return CommandOutcome(accepted: false, message: "视野内没有可抓拍的可疑人物")
+        }
+
+        lastPhotoTime[playerId] = matchTime
+        let roomName = scenario.map.rooms.first(where: { $0.id == caught.roomId })?.name ?? caught.roomId
+        let reason: String
+        if activeTaskSessions[caught.id]?.isActivelyChanneling == true || activeTaskSessions[caught.id]?.isPausedByWitness == true {
+            reason = caught.assignedObjective?.looksSuspiciousBecause ?? "正在鬼祟执行秘密操作"
+        } else if !caught.stains.isEmpty {
+            reason = "身上带着「\(caught.stains.map(\.displayName).joined(separator: "·"))」"
+        } else {
+            reason = "半夜在「\(roomName)」独自徘徊"
+        }
+
+        let card = LeverageCard(
+            id: "snap_\(UUID().uuidString.prefix(8))",
+            holderId: playerId,
+            targetPlayerId: caught.id,
+            targetPlayerName: caught.displayName,
+            targetRoleId: caught.roleId,
+            targetStains: Array(caught.stains),
+            objectiveId: "manual_snap_\(seq)",
+            roomName: roomName,
+            taskTitle: "现场抓拍",
+            looksSuspiciousBecause: reason,
+            clockTimeText: formatDisplayedClock(),
+            createdAt: matchTime
+        )
+        leverageCards.append(card)
+        GameLogger.shared.info("SNAP", "\(actor.displayName) 用 [C] 咔嚓抓拍了 \(caught.displayName)：\(roomName)·\(reason)")
+        recordHighlight(kind: "blackmail", actor: actor.displayName, target: caught.displayName, item: "拍立得照片", x: caught.x, y: caught.y)
+        return CommandOutcome(accepted: true, message: "📸 咔嚓！拍下了「\(caught.displayName)」在\(roomName)的现场照片！")
+    }
+
+    private func advanceActiveTasks(dt: Double) {
+        var finishedPlayers: [String] = []
+        for (pid, var session) in activeTaskSessions {
+            guard session.isActivelyChanneling, let p = players[pid], p.status == .alive, !p.objectiveCompleted else {
+                continue
+            }
+            // If player walked away to dodge suspicion, pause channeling while keeping saved progress!
+            if hypot(p.x - session.targetX, p.y - session.targetY) > interactRange + 32 || p.hidingInContainerId != nil {
+                session.isActivelyChanneling = false
+                session.isPausedByWitness = false
+                activeTaskSessions[pid] = session
+                continue
+            }
+            let witnesses = witnessingPlayers(for: p)
+            session.witnessCount = witnesses.count
+            if !witnesses.isEmpty {
+                // Freeze progress & hand every witness a real caught-red-handed LeverageCard!
+                session.isPausedByWitness = true
+                activeTaskSessions[pid] = session
+                issueLeverageCardsIfNeeded(for: p, session: session, witnesses: witnesses)
+                continue
+            }
+            session.isPausedByWitness = false
+            session.progress += dt / max(0.5, session.durationSec)
+            if session.progress >= 1.0 {
+                session.progress = 1.0
+                activeTaskSessions[pid] = session
+                finishedPlayers.append(pid)
+            } else {
+                activeTaskSessions[pid] = session
+            }
+        }
+
+        for pid in finishedPlayers {
+            executeGuidedTaskCompletion(for: pid)
+            activeTaskSessions.removeValue(forKey: pid)
+        }
+    }
+
+    private func executeGuidedTaskCompletion(for playerId: String) {
+        guard let p = players[playerId], !p.objectiveCompleted,
+              let obj = p.assignedObjective ?? scenario.meta.roles.first(where: { $0.id == p.roleId })?.secretObjective else {
+            return
+        }
+
+        switch obj.kind {
+        case .wipeAnyDecal:
+            if let d = decals.min(by: { hypot($0.x - p.x, $0.y - p.y) < hypot($1.x - p.x, $1.y - p.y) }) {
+                _ = handleWipeDecal(playerId: playerId, decalId: d.id)
+            }
+        case .tamperClock:
+            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "clock" }) {
+                _ = handleTamperClock(playerId: playerId, fixtureId: f.id)
+            }
+        case .swapShoes:
+            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "shoeRack" }) {
+                _ = handleSwapShoes(playerId: playerId, fixtureId: f.id)
+            }
+        case .triggerBlackout:
+            if let f = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fusebox" }) {
+                _ = handleTogglePower(playerId: playerId, fixtureId: f.id)
+            }
+        case .burnItem:
+            let itemId = obj.targetItemId ?? items.values.first(where: { $0.location == .player(playerId: playerId) })?.id
+            let fix = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "fireplace" })
+            if let iid = itemId, let fid = fix?.id {
+                _ = handleBurnItem(playerId: playerId, itemId: iid, fixtureId: fid)
+            }
+        case .stashItemInContainer:
+            let itemId = obj.targetItemId ?? items.values.first(where: { $0.location == .player(playerId: playerId) })?.id
+            let c = scenario.map.containers.first(where: { $0.id == obj.targetContainerId }) ?? scenario.map.containers.first
+            if let iid = itemId, let cid = c?.id {
+                _ = handleStashItem(playerId: playerId, itemId: iid, containerId: cid)
+            }
+        case .deliverItemToFixture:
+            let itemId = obj.targetItemId ?? items.values.first(where: { $0.location == .player(playerId: playerId) })?.id
+            let fix = scenario.map.fixtures.first(where: { $0.id == obj.targetFixtureId }) ?? scenario.map.fixtures.first(where: { $0.kind == "objectiveDesk" })
+            if let iid = itemId, let fid = fix?.id {
+                _ = handleDeliverItem(playerId: playerId, itemId: iid, fixtureId: fid)
+            }
+        case .plantItemElsewhere:
+            let itemId = obj.targetItemId ?? items.values.first(where: { $0.location == .player(playerId: playerId) })?.id
+            let c = scenario.map.containers.first(where: { $0.id == obj.targetContainerId }) ?? scenario.map.containers.first(where: { $0.id == "doctor_bag" }) ?? scenario.map.containers.first
+            if let iid = itemId, let cid = c?.id {
+                _ = handleStashItem(playerId: playerId, itemId: iid, containerId: cid)
+            }
+        }
+        // Guarantee objective completes once the full stealth timer finishes
+        if var updated = players[playerId], !updated.objectiveCompleted {
+            updated.objectiveCompleted = true
+            updated.stats.objectiveCompleted = true
+            updated.score += obj.rewardPoints
+            players[playerId] = updated
+            recordHighlight(kind: "objectiveComplete", actor: updated.displayName, target: nil, item: obj.title, x: updated.x, y: updated.y)
+            pushFeed("你秘密完成了任务：「\(obj.title)」(+\(obj.rewardPoints)分)！")
+        }
+    }
+
+    private func handleKillPlayer(playerId: String, targetId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var actor = players[playerId], var target = players[targetId] else {
+            return CommandOutcome(accepted: false)
+        }
+        guard actor.status == .alive, target.status == .alive, playerId != targetId else {
+            return CommandOutcome(accepted: false)
+        }
+
+        // Who can silence/kill?
+        // 1) Original killer: always (22s cooldown)
+        // 2) Ordinary player ("绝境灭口"): when target holds an untorn LeverageCard against them OR actor carries a sharp/weapon item (30s cooldown)
+        let holdsLeverageAgainstActor = leverageCards.contains {
+            $0.holderId == targetId && $0.targetPlayerId == playerId && !$0.isTorn
+        }
+        let carriesSharpWeapon = items.values.contains {
+            $0.location == .player(playerId: playerId) && ($0.tags.contains("murderWeapon") || $0.tags.contains("sharp") || $0.kind == "weapon")
+        }
+        guard actor.isKiller || holdsLeverageAgainstActor || carriesSharpWeapon else {
+            return CommandOutcome(accepted: false, message: "需为真凶、持有锐器，或对方手握你的把柄卡才可绝境灭口！")
+        }
+
+        let cooldown: Double = actor.isKiller ? 22.0 : 30.0
+        guard matchTime - actor.lastKillTime >= cooldown else {
+            return CommandOutcome(accepted: false, message: "灭口冷却中")
+        }
+        guard hypot(actor.x - target.x, actor.y - target.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离目标太远")
+        }
+
+        actor.lastKillTime = matchTime
+        actor.stains.insert(.bloodSleeve)
+        actor.footprintCharge = 6
+        actor.footprintColorHex = "#9E1B1B"
+        actor.stats.killsCount += 1
+        if !actor.isKiller && target.isKiller {
+            actor.stats.killedRealKiller = true
+        }
+        target.status = .dead
+        players[playerId] = actor
+        players[targetId] = target
+
+        // Open a 2.5-second Last-Breath Counterplay window for the dying victim!
+        lastBreathSessions[targetId] = LastBreathState(
+            victimId: targetId,
+            attackerId: playerId,
+            expiresAt: matchTime + 2.5,
+            triggered: false
+        )
+
+        // Silence destroys any untorn LeverageCards the victim held against the attacker!
+        var destroyedCards = 0
+        for i in leverageCards.indices {
+            if leverageCards[i].holderId == targetId && leverageCards[i].targetPlayerId == playerId && !leverageCards[i].isTorn {
+                leverageCards[i].isTorn = true
+                destroyedCards += 1
+            }
+        }
+
+        appendDecal(DecalRecord(
+            id: nextDecalID, x: target.x, y: target.y, angle: 0,
+            colorHex: "#9E1B1B", shoeType: .none, kind: "bloodPool", opacity: 1.0, createdAt: matchTime
+        ))
+        recordHighlight(kind: "kill", actor: actor.displayName, target: target.displayName, item: actor.isKiller ? "真凶行凶" : "绝境灭口", x: target.x, y: target.y)
+        GameLogger.shared.info("KILL", "\(actor.displayName)(isKiller=\(actor.isKiller)) 灭口了 \(target.displayName)(isKiller=\(target.isKiller)) 销毁把柄=\(destroyedCards)")
+        pushFeed("有人倒下了……赶快查找线索或摇铃开会！")
+
+        // Do NOT spoil if an ordinary player killed the real killer!
+        // Only auto-conclude if <= 1 living player remains.
+        let aliveCount = players.values.filter { $0.status == .alive }.count
+        if aliveCount <= 1 {
+            let winner = players.values.contains(where: { $0.isKiller && $0.status == .alive }) ? "killer" : "nobody"
+            concludeMatch(winner: winner)
+            return CommandOutcome(accepted: true, message: "屋里只剩最后一名幸存者，天亮警察破门而入！")
+        }
+
+        if !actor.isKiller {
+            let extra = destroyedCards > 0 ? "把柄卡已染血作废！" : ""
+            return CommandOutcome(accepted: true, message: "已绝境灭口 \(target.displayName)！\(extra)你身上已沾血，天亮将被按重罪追责！")
+        }
+        return CommandOutcome(accepted: true, message: "已解决 \(target.displayName)！快擦脚印！")
+    }
+
+    private func handleRingBell(playerId: String, isFinalVote: Bool, force: Bool = false) -> CommandOutcome {
+        guard phase == .freeRoam else { return CommandOutcome(accepted: false) }
+        if !force {
+            guard let p = players[playerId], p.status == .alive else { return CommandOutcome(accepted: false) }
+        }
+        phase = .roundtable
+        roundtable = RoundtableState(
+            callerId: playerId,
+            isFinalVote: isFinalVote,
+            phaseEndsAt: matchTime + scenario.meta.roundtableDurationSec
+        )
+        let callerName = players[playerId]?.displayName ?? "系统"
+        announce(isFinalVote ? "天亮倒计时！最后一次圆桌庭审开始！" : "\(callerName) 摇响铜铃！全员集合圆桌对质！")
+        pushFeed("圆桌庭审开始：可拍桌甩出证物、豪赌搜身或投票。")
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleBlackmail(playerId: String, targetId: String, message: String) -> CommandOutcome {
+        guard let actor = players[playerId], let target = players[targetId], playerId != targetId else {
+            return CommandOutcome(accepted: false)
+        }
+        let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return CommandOutcome(accepted: false) }
+        let note = BlackmailNote(
+            id: UUID().uuidString,
+            fromPlayerId: playerId,
+            toPlayerId: targetId,
+            message: String(clean.prefix(80)),
+            timestamp: matchTime
+        )
+        privateMessages.append(note)
+        if var mutActor = players[playerId] {
+            mutActor.stats.blackmailsSent += 1
+            players[playerId] = mutActor
+        }
+        recordHighlight(kind: "blackmail", actor: actor.displayName, target: target.displayName, item: nil, x: actor.x, y: actor.y)
+        return CommandOutcome(accepted: true, message: "私密勒索已送达 \(target.displayName)")
+    }
+
+    // MARK: - Secret Plastic Alliance Pact & Betrayal
+
+    private func handleProposePact(playerId: String, targetId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let actor = players[playerId], let target = players[targetId],
+              actor.status == .alive, target.status == .alive, playerId != targetId else {
+            return CommandOutcome(accepted: false, message: "当前无法发起结盟")
+        }
+        let exists = secretPacts.contains {
+            ($0.proposerId == playerId && $0.targetId == targetId || $0.proposerId == targetId && $0.targetId == playerId) &&
+            ($0.status == "pending" || $0.status == "active")
+        }
+        guard !exists else {
+            return CommandOutcome(accepted: false, message: "你们之间已有待处理或生效中的血契")
+        }
+        let pact = SecretPact(
+            id: "pact_\(UUID().uuidString.prefix(8))",
+            proposerId: playerId,
+            proposerName: actor.displayName,
+            targetId: targetId,
+            targetName: target.displayName,
+            status: "pending",
+            createdAt: matchTime
+        )
+        secretPacts.append(pact)
+        GameLogger.shared.info("PACT", "\(actor.displayName) 向 \(target.displayName) 发起塑料同盟血契")
+        return CommandOutcome(accepted: true, message: "🤝 已向 \(target.displayName) 发起封口血契！守约各+30分并免1条轻罪！")
+    }
+
+    private func handleRespondPact(playerId: String, pactId: String, accept: Bool) -> CommandOutcome {
+        guard let idx = secretPacts.firstIndex(where: { $0.id == pactId }),
+              secretPacts[idx].targetId == playerId,
+              secretPacts[idx].status == "pending" else {
+            return CommandOutcome(accepted: false, message: "血契邀请已失效")
+        }
+        var pact = secretPacts[idx]
+        if accept {
+            pact.status = "active"
+            secretPacts[idx] = pact
+            GameLogger.shared.info("PACT", "\(pact.targetName) 与 \(pact.proposerName) 签署了封口血契！")
+            recordHighlight(kind: "blackmail", actor: pact.proposerName, target: pact.targetName, item: "封口血契", x: players[playerId]?.x ?? 0, y: players[playerId]?.y ?? 0)
+            return CommandOutcome(accepted: true, message: "🤝 血契生效！圆桌互保各+30分且免1项轻罪——但小心对方背刺！")
+        } else {
+            pact.status = "rejected"
+            secretPacts[idx] = pact
+            return CommandOutcome(accepted: true, message: "你拒绝了 \(pact.proposerName) 的结盟邀请。")
+        }
+    }
+
+    // MARK: - Victim 2.5s Last-Breath Counterplay
+
+    private func handleStruggleLastBreath(playerId: String) -> CommandOutcome {
+        guard var lb = lastBreathSessions[playerId], !lb.triggered, matchTime <= lb.expiresAt else {
+            return CommandOutcome(accepted: false, message: "临终反抗窗口已过")
+        }
+        guard let victim = players[playerId], let attacker = players[lb.attackerId] else {
+            return CommandOutcome(accepted: false)
+        }
+        lb.triggered = true
+        lastBreathSessions[playerId] = lb
+
+        let attackerRole = scenario.meta.roles.first(where: { $0.id == attacker.roleId })
+        let roleLabel = attackerRole.map { "\($0.title)同款" } ?? "神秘"
+        let colorHex = attackerRole?.colorHex ?? "#FFD54F"
+        let btnId = "ripped_button_\(UUID().uuidString.prefix(6))"
+        let buttonItem = EvidenceItem(
+            id: btnId,
+            name: "沾血衣扣（\(roleLabel)色）",
+            description: "死者咽气前拼死扯下的衣扣，颜色与「\(attackerRole?.name ?? "神秘宾客")」的衣物高度吻合！",
+            kind: "clue",
+            location: .floor(roomId: victim.roomId, x: victim.x + 12, y: victim.y - 8),
+            tags: ["bloody", "buttonClue", "incriminating"],
+            trueOwnerId: attacker.roleId,
+            lastTouchedBy: playerId,
+            colorHex: colorHex,
+            isEvidenceRevealed: true
+        )
+        items[btnId] = buttonItem
+
+        var mutVictim = victim
+        mutVictim.stats.rippedButtonsCount += 1
+        players[playerId] = mutVictim
+
+        announce("🩸 临终反杀！倒下的 \(victim.displayName) 在咽气前拼死扯下了行凶者的一颗「\(roleLabel)色衣扣」！")
+        GameLogger.shared.info("LASTBREATH", "\(victim.displayName) 临终扯下了 \(attacker.displayName)(\(roleLabel)) 的纽扣！")
+        recordHighlight(kind: "pickup", actor: victim.displayName, target: "尸体旁", item: buttonItem.name, x: victim.x, y: victim.y)
+        return CommandOutcome(accepted: true, message: "🩸 反杀成功！你扯下了行凶者的一颗沾血衣扣掉在地上！")
+    }
+
+    private func handleDemandWithLeverage(playerId: String, cardId: String, demandText: String, demandItemTransfer: Bool) -> CommandOutcome {
+        guard let idx = leverageCards.firstIndex(where: { $0.id == cardId }),
+              leverageCards[idx].holderId == playerId,
+              !leverageCards[idx].isTorn else {
+            return CommandOutcome(accepted: false, message: "把柄卡无效或已撕毁")
+        }
+        let card = leverageCards[idx]
+        guard let holder = players[playerId], let target = players[card.targetPlayerId] else {
+            return CommandOutcome(accepted: false)
+        }
+        let text = demandText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let offer = BlackmailOffer(
+            id: "off_\(UUID().uuidString.prefix(8))",
+            cardId: card.id,
+            fromPlayerId: playerId,
+            fromPlayerName: holder.displayName,
+            toPlayerId: target.id,
+            toPlayerName: target.displayName,
+            cardSummary: "[\(card.clockTimeText) \(card.roomName)] \(card.looksSuspiciousBecause)",
+            demandText: text.isEmpty ? "交出你身上的一件物品，我就当场撕掉把柄卡！" : String(text.prefix(80)),
+            demandItemTransfer: demandItemTransfer,
+            status: "pending",
+            createdAt: matchTime
+        )
+        blackmailOffers.append(offer)
+        var mutHolder = holder
+        mutHolder.stats.blackmailsSent += 1
+        players[playerId] = mutHolder
+        GameLogger.shared.info("LEVERAGE", "\(holder.displayName) 用把柄卡敲诈 \(target.displayName): \(offer.demandText)")
+        return CommandOutcome(accepted: true, message: "已向 \(target.displayName) 发起把柄交易！")
+    }
+
+    private func handleRespondBlackmailOffer(playerId: String, offerId: String, accept: Bool) -> CommandOutcome {
+        guard let oIdx = blackmailOffers.firstIndex(where: { $0.id == offerId }),
+              blackmailOffers[oIdx].toPlayerId == playerId,
+              blackmailOffers[oIdx].status == "pending" else {
+            return CommandOutcome(accepted: false, message: "勒索交易已失效")
+        }
+        var offer = blackmailOffers[oIdx]
+        if accept {
+            offer.status = "accepted"
+            blackmailOffers[oIdx] = offer
+            // Tear the leverage card!
+            if let cIdx = leverageCards.firstIndex(where: { $0.id == offer.cardId }) {
+                leverageCards[cIdx].isTorn = true
+            }
+            // Optionally transfer 1 item from target -> blackmailer atomically
+            var transferredName: String? = nil
+            if offer.demandItemTransfer,
+               let victimItem = items.values.first(where: { $0.location == .player(playerId: playerId) }) {
+                var moved = victimItem
+                moved.location = .player(playerId: offer.fromPlayerId)
+                moved.lastTouchedBy = playerId
+                items[victimItem.id] = moved
+                transferredName = victimItem.name
+            }
+            GameLogger.shared.info("LEVERAGE", "\(offer.toPlayerName) 接受勒索交易，把柄卡已撕毁，转移物品=\(transferredName ?? "无")")
+            recordHighlight(kind: "blackmail", actor: offer.fromPlayerName, target: offer.toPlayerName, item: transferredName ?? "封口协议", x: players[playerId]?.x ?? 0, y: players[playerId]?.y ?? 0)
+            let suffix = transferredName.map { "，交出了「\($0)」" } ?? ""
+            return CommandOutcome(accepted: true, message: "🤝 交易达成\(suffix)，对方把柄卡已当场撕毁！")
+        } else {
+            offer.status = "rejected"
+            blackmailOffers[oIdx] = offer
+            GameLogger.shared.info("LEVERAGE", "\(offer.toPlayerName) 硬刚拒绝了 \(offer.fromPlayerName) 的勒索！")
+            return CommandOutcome(accepted: true, message: "你硬刚拒绝了交易！小心对方在圆桌甩出把柄卡！")
+        }
+    }
+
+    private func handleTearLeverageCard(playerId: String, cardId: String) -> CommandOutcome {
+        guard let idx = leverageCards.firstIndex(where: { $0.id == cardId }),
+              leverageCards[idx].holderId == playerId,
+              !leverageCards[idx].isTorn else {
+            return CommandOutcome(accepted: false, message: "无法撕毁该把柄卡")
+        }
+        leverageCards[idx].isTorn = true
+        let tName = leverageCards[idx].targetPlayerName
+        GameLogger.shared.info("LEVERAGE", "持有者 \(playerId) 主动撕毁了 \(tName) 的把柄卡")
+        return CommandOutcome(accepted: true, message: "你当场撕毁了 \(tName) 的把柄卡！")
+    }
+
+    private func handlePresentLeverageCard(playerId: String, cardId: String, slogan: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false, message: "只能在圆桌庭审时拍桌亮把柄卡")
+        }
+        guard let idx = leverageCards.firstIndex(where: { $0.id == cardId }),
+              leverageCards[idx].holderId == playerId,
+              !leverageCards[idx].isTorn else {
+            return CommandOutcome(accepted: false, message: "把柄卡无效或已经被撕毁！")
+        }
+        leverageCards[idx].isPresented = true
+        let card = leverageCards[idx]
+        let shout = slogan.isEmpty ? "我抓了他个现行！" : slogan
+        let relation = "目击咬住 \(card.targetPlayerName)：[\(card.clockTimeText) \(card.roomName)] 有人撞见这个人\(card.looksSuspiciousBecause)。"
+        let entry = PresentedEvidence(
+            id: UUID().uuidString,
+            presenterId: playerId,
+            targetPlayerId: card.targetPlayerId,
+            itemId: card.id,
+            itemName: "抓现行把柄卡：\(card.looksSuspiciousBecause)",
+            tags: ["目击铁证", card.clockTimeText, card.roomName],
+            slogan: shout,
+            relationText: relation,
+            linkedPlayerIds: [card.targetPlayerId],
+            timestamp: matchTime
+        )
+        rt.presented.append(entry)
+        rt.suspicionScores[card.targetPlayerId, default: 0] = min(100, rt.suspicionScores[card.targetPlayerId, default: 0] + 38)
+        roundtable = rt
+        announce("📸 \(actor.displayName) 拍桌甩出把柄卡：「[\(card.clockTimeText) \(card.roomName)] 撞见 \(card.targetPlayerName) \(card.looksSuspiciousBecause)！」")
+        recordHighlight(kind: "present", actor: actor.displayName, target: card.targetPlayerName, item: "抓现行把柄卡", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+        return CommandOutcome(accepted: true, message: "已拍桌甩出抓现行把柄卡！")
+    }
+
+    private func handlePresentEvidence(playerId: String, itemId: String, targetId: String?, slogan: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId] else { return CommandOutcome(accepted: false) }
+        // Must hold the item or have already revealed it
+        guard item.location == .player(playerId: playerId) || item.isEvidenceRevealed else {
+            return CommandOutcome(accepted: false, message: "你手里没有这件证物")
+        }
+        item.isEvidenceRevealed = true
+        items[itemId] = item
+
+        let shout = slogan.isEmpty ? (scenario.dialogues.roundtablePrompts.randomElement() ?? "看这个！") : slogan
+        let people = playerOrder.compactMap { pid -> CourtPerson? in
+            guard let p = players[pid] else { return nil }
+            return CourtPerson(player: p)
+        }
+        let briefing = EvidenceRelations.briefing(item: item, scenario: scenario, people: people)
+        let targetPerson = targetId.flatMap { tid in people.first(where: { $0.id == tid }) }
+        let targetLabel = targetPerson.map { EvidenceRelations.label($0, scenario: scenario) }
+        let best = targetId.map { briefing.bestStrength(for: $0) } ?? 0
+        let strongLabels = briefing.strongPlayerIds.compactMap { pid in
+            people.first(where: { $0.id == pid }).map { EvidenceRelations.label($0, scenario: scenario) }
+        }
+        let fit = EvidenceRelations.accusationFit(
+            itemName: item.name,
+            targetLabel: targetLabel,
+            bestStrength: best,
+            strongLabels: strongLabels
+        )
+        let entry = PresentedEvidence(
+            id: UUID().uuidString,
+            presenterId: playerId,
+            targetPlayerId: targetId,
+            itemId: item.id,
+            itemName: item.name,
+            tags: Array(item.tags).sorted(),
+            slogan: shout,
+            relationText: briefing.headline + " " + fit,
+            linkedPlayerIds: briefing.strongPlayerIds,
+            timestamp: matchTime
+        )
+        rt.presented.append(entry)
+        if let tid = targetId {
+            let delta = EvidenceRelations.suspicionDelta(bestStrength: best, tags: item.tags)
+            rt.suspicionScores[tid, default: 0] = min(100, rt.suspicionScores[tid, default: 0] + delta)
+        }
+        roundtable = rt
+
+        let targetName = targetLabel ?? "全场"
+        announce("💥 \(actor.displayName) 拍桌亮出【\(item.name)】指控 \(targetName)。\(fit)")
+        recordHighlight(kind: "present", actor: actor.displayName, target: targetName, item: item.name, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleObjectEvidence(playerId: String, presentedId: String, counterItemId: String?, slogan: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false, message: "当前无法发起反对")
+        }
+        guard let idx = rt.presented.firstIndex(where: { $0.id == presentedId }) else {
+            return CommandOutcome(accepted: false, message: "找不到该指控")
+        }
+        guard !rt.presented[idx].wasObjected else {
+            return CommandOutcome(accepted: false, message: "这条指控已经被反驳过了！")
+        }
+        let accuserId = rt.presented[idx].presenterId
+        guard accuserId != playerId else {
+            return CommandOutcome(accepted: false, message: "不能反对你自己拍的证据")
+        }
+
+        // Check counter item or once-per-round fierce oral rebuttal
+        var usedItemName: String? = nil
+        if let cid = counterItemId, var cItem = items[cid], cItem.location == .player(playerId: playerId) {
+            cItem.isEvidenceRevealed = true
+            items[cid] = cItem
+            usedItemName = cItem.name
+        } else {
+            guard !rt.objectedByPlayers.contains(playerId) else {
+                return CommandOutcome(accepted: false, message: "本轮口头反对已用完，请选用反证物品！")
+            }
+            rt.objectedByPlayers.insert(playerId)
+        }
+
+        rt.presented[idx].wasObjected = true
+        let clearedTargetId = rt.presented[idx].targetPlayerId ?? playerId
+        let reduction = usedItemName != nil ? 30 : 18
+        rt.suspicionScores[clearedTargetId] = max(0, (rt.suspicionScores[clearedTargetId] ?? 0) - reduction)
+        rt.suspicionScores[accuserId, default: 0] = min(100, rt.suspicionScores[accuserId, default: 0] + 16)
+
+        let accuserName = players[accuserId]?.displayName ?? "对方"
+        let shout = slogan.isEmpty ? "反对！你撒谎！" : slogan
+        let banner = usedItemName.map { "⚡️ 反对！\(actor.displayName) 甩出「\($0)」：「\(shout)」—— 嫌疑反弹给 \(accuserName)！" }
+            ?? "⚡️ 反对！\(actor.displayName) 当庭怒怼：「\(shout)」—— 嫌疑反弹给 \(accuserName)！"
+        rt.lastObjectionBanner = banner
+        rt.lastObjectionSeq += 1
+        roundtable = rt
+
+        announce(banner)
+        GameLogger.shared.info("COURT", "\(actor.displayName) 反对 \(accuserName) 的指控 (反证=\(usedItemName ?? "口头反击"))")
+        recordHighlight(kind: "present", actor: actor.displayName, target: accuserName, item: usedItemName ?? "当庭反对", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+        return CommandOutcome(accepted: true, message: "⚡️ 反对成功！对方逻辑被当场震碎！")
+    }
+
+    private func handleDetectiveSearch(playerId: String, targetId: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, var detective = players[playerId], let target = players[targetId] else {
+            return CommandOutcome(accepted: false)
+        }
+        guard detective.isDetective, !rt.detectiveSearchUsed, playerId != targetId, detective.status == .alive else {
+            return CommandOutcome(accepted: false, message: "无搜身权或本轮已使用")
+        }
+        rt.detectiveSearchUsed = true
+
+        let targetItems = items.values.filter { $0.location == .player(playerId: targetId) }
+        let dirtyItem = targetItems.first { $0.tags.contains("bloody") || $0.tags.contains("murderWeapon") || $0.tags.contains("incriminating") || $0.tags.contains("stolenCandidate") }
+
+        if let found = dirtyItem {
+            var revealed = found
+            revealed.isEvidenceRevealed = true
+            items[found.id] = revealed
+            detective.stats.searchesSucceeded += 1
+            players[playerId] = detective
+            rt.suspicionScores[targetId, default: 0] = min(100, rt.suspicionScores[targetId, default: 0] + 45)
+            rt.searchBannerText = "🔍 搜身大成功！在 \(target.displayName) 身上搜出【\(found.name)】！"
+            announce(rt.searchBannerText!)
+            recordHighlight(kind: "searchHit", actor: detective.displayName, target: target.displayName, item: found.name, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+        } else {
+            // Detective loses badge + clown nose!
+            detective.isDetective = false
+            detective.stains.insert(.clownNose)
+            detective.stats.searchesFailed += 1
+            players[playerId] = detective
+            rt.searchBannerText = "🤡 翻车社死！\(target.displayName) 身上清白无物，侦探徽章当场碎裂！"
+            announce(rt.searchBannerText!)
+            recordHighlight(kind: "searchFail", actor: detective.displayName, target: target.displayName, item: nil, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+        }
+
+        roundtable = rt
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleImpeach(playerId: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        rt.impeachVotes.insert(playerId)
+        let aliveCount = players.values.filter { $0.status == .alive }.count
+        if rt.impeachVotes.count >= max(2, (aliveCount + 1) / 2) {
+            for pid in playerOrder {
+                if var pl = players[pid], pl.isDetective {
+                    pl.isDetective = false
+                    pl.stains.insert(.clownNose)
+                    players[pid] = pl
+                    announce("弹劾通过！\(pl.displayName) 的侦探徽章被当场剥夺！")
+                }
+            }
+        }
+        roundtable = rt
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleCastVote(playerId: String, targetId: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let voter = players[playerId], voter.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        if targetId != "skip" && players[targetId] == nil {
+            return CommandOutcome(accepted: false)
+        }
+        rt.votes[playerId] = targetId
+        roundtable = rt
+
+        // Check for dramatic PLASTIC ALLIANCE BETRAYAL!
+        if targetId != "skip" {
+            for idx in secretPacts.indices where secretPacts[idx].status == "active" {
+                let p = secretPacts[idx]
+                let isPair = (p.proposerId == playerId && p.targetId == targetId) || (p.targetId == playerId && p.proposerId == targetId)
+                if isPair {
+                    secretPacts[idx].status = "betrayed"
+                    secretPacts[idx].betrayedById = playerId
+                    var traitor = voter
+                    traitor.stats.betrayedAlly = true
+                    players[playerId] = traitor
+                    let allyName = players[targetId]?.displayName ?? "盟友"
+                    let msg = "💔 塑料同盟当场背刺！\(voter.displayName) 在圆桌上反手把盟友 \(allyName) 投了！！"
+                    announce(msg)
+                    pushFeed(msg)
+                    GameLogger.shared.info("PACT", msg)
+                    recordHighlight(kind: "present", actor: voter.displayName, target: allyName, item: "当场背刺盟友！", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+                }
+            }
+        }
+
+        let aliveCount = players.values.filter { $0.status == .alive }.count
+        if rt.votes.count >= aliveCount {
+            finalizeRoundtableVote()
+        }
+        return CommandOutcome(accepted: true)
+    }
+
+    private func finalizeRoundtableVote() {
+        guard let rt = roundtable else { return }
+        var counts: [String: Int] = [:]
+        for (_, t) in rt.votes {
+            counts[t, default: 0] += 1
+        }
+        let sorted = counts.sorted { $0.value > $1.value }
+        let topTarget: String?
+        if let first = sorted.first, first.key != "skip" {
+            if sorted.count >= 2 && sorted[1].value == first.value {
+                topTarget = nil // tie
+            } else {
+                topTarget = first.key
+            }
+        } else {
+            topTarget = nil
+        }
+
+        if let jailedId = topTarget, var victim = players[jailedId] {
+            victim.status = .jailed
+            if !victim.isKiller { victim.stats.wasWronglyJailed = true }
+            if let cellar = scenario.map.rooms.first(where: { $0.isBasement }) {
+                let rect = cellar.worldRect(tileSize: scenario.map.tileSize)
+                victim.x = (rect.minX + rect.maxX) * 0.5
+                victim.y = (rect.minY + rect.maxY) * 0.5
+                victim.roomId = cellar.id
+            }
+            players[jailedId] = victim
+            recordHighlight(kind: "voteOut", actor: nil, target: victim.displayName, item: nil, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+            announce("投票结果：\(victim.displayName) 被五花大绑关进了地下室！")
+
+            if victim.isKiller {
+                concludeMatch(winner: "innocents")
+                return
+            } else if rt.isFinalVote {
+                concludeMatch(winner: "killer")
+                return
+            }
+        } else {
+            announce("无人被投出！\(rt.isFinalVote ? "天亮了，警察破门而入！" : "继续回到山庄调查！")")
+            if rt.isFinalVote {
+                concludeMatch(winner: "nobody")
+                return
+            }
+        }
+
+        roundtable = nil
+        phase = .freeRoam
+        phaseTimer = max(60.0, scenario.meta.matchDurationSec - matchTime)
+    }
+
+    private func handleGhostHaunt(playerId: String, fixtureId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], (p.status == .dead || p.status == .jailed) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard matchTime - p.lastGhostHauntTime >= 15.0 else {
+            return CommandOutcome(accepted: false, message: "鬼魂搞事冷却中")
+        }
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId }) else {
+            return CommandOutcome(accepted: false)
+        }
+        p.lastGhostHauntTime = matchTime
+        p.stats.hauntsCount += 1
+        players[playerId] = p
+        announce("👻 「\(f.name)」突然发出诡异的响动！")
+        recordHighlight(kind: "ghostHaunt", actor: p.displayName, target: f.name, item: nil, x: f.x, y: f.y)
+        return CommandOutcome(accepted: true, message: "已制造灵异动静！")
+    }
+
+    // MARK: - Objective, Events, Replay & Endings
+
+    private func checkObjectiveCompletion(
+        for playerId: String,
+        action: ObjectiveKind? = nil,
+        itemId actedItemId: String? = nil,
+        fixtureId actedFixtureId: String? = nil,
+        containerId actedContainerId: String? = nil
+    ) {
+        guard var p = players[playerId], !p.objectiveCompleted else { return }
+        guard let obj = p.assignedObjective ?? scenario.meta.roles.first(where: { $0.id == p.roleId })?.secretObjective else { return }
+
+        let completed: Bool
+        switch obj.kind {
+        case .wipeAnyDecal:
+            completed = (action == .wipeAnyDecal)
+        case .tamperClock:
+            completed = (action == .tamperClock)
+        case .swapShoes:
+            completed = (action == .swapShoes)
+        case .triggerBlackout:
+            completed = (action == .triggerBlackout)
+        case .burnItem:
+            if let itemId = obj.targetItemId, let item = items[itemId] {
+                completed = (item.location == .destroyed && item.tags.contains("burned"))
+            } else {
+                completed = (action == .burnItem)
+            }
+        case .stashItemInContainer:
+            if let itemId = obj.targetItemId, let item = items[itemId] {
+                if let cid = obj.targetContainerId {
+                    completed = (item.location == .container(containerId: cid))
+                } else {
+                    if case .container = item.location { completed = true } else { completed = false }
+                }
+            } else if let targetCid = obj.targetContainerId {
+                completed = (actedContainerId == targetCid)
+            } else {
+                completed = (action == .stashItemInContainer)
+            }
+        case .deliverItemToFixture:
+            if let itemId = obj.targetItemId, let item = items[itemId] {
+                completed = item.tags.contains("tampered")
+            } else if let targetFid = obj.targetFixtureId {
+                completed = (actedFixtureId == targetFid)
+            } else {
+                completed = (action == .deliverItemToFixture)
+            }
+        case .plantItemElsewhere:
+            if let itemId = obj.targetItemId, let item = items[itemId] {
+                switch item.location {
+                case .container(let cid):
+                    completed = (obj.targetContainerId == nil || cid == obj.targetContainerId)
+                case .player(let pid):
+                    completed = (pid != playerId)
+                default:
+                    completed = false
+                }
+            } else {
+                completed = (action == .plantItemElsewhere)
+            }
+        }
+
+        if completed {
+            p.objectiveCompleted = true
+            p.stats.objectiveCompleted = true
+            p.score += obj.rewardPoints
+            players[playerId] = p
+            recordHighlight(kind: "objectiveComplete", actor: p.displayName, target: nil, item: obj.title, x: p.x, y: p.y)
+            pushFeed("你秘密完成了任务：「\(obj.title)」(+\(obj.rewardPoints)分)！")
+        }
+    }
+
+    private func checkScheduledEvents() {
+        for ev in scenario.events {
+            guard !triggeredEventIDs.contains(ev.id) else { continue }
+            if matchTime >= ev.triggerWindowStartSec && matchTime <= ev.triggerWindowEndSec {
+                triggeredEventIDs.insert(ev.id)
+                switch ev.type {
+                case "blackout_lightning":
+                    let intervals = (ev.payload["lightningIntervals"] ?? "3,8,14")
+                        .split(separator: ",")
+                        .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                    triggerBlackout(duration: ev.durationSec, headline: ev.headline, lightningOffsets: intervals)
+                case "random_lock":
+                    let cands = (ev.payload["candidateDoors"] ?? "")
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { doors[$0] != nil }
+                    if let chosen = cands.randomElement(), var d = doors[chosen] {
+                        d.isLocked = true
+                        d.lockExpiresAt = matchTime + ev.durationSec
+                        doors[chosen] = d
+                        announce(ev.headline)
+                    }
+                case "late_telegram":
+                    announce(ev.headline)
+                    pushFeed("电报急报：\(ev.headline)")
+                    if let revealTag = ev.payload["revealTag"] {
+                        for (id, var item) in items where item.tags.contains(revealTag) {
+                            item.isEvidenceRevealed = true
+                            items[id] = item
+                        }
+                    }
+                default:
+                    announce(ev.headline)
+                }
+            }
+        }
+    }
+
+    private func triggerBlackout(duration: Double, headline: String, lightningOffsets: [Double] = [3, 8, 13]) {
+        isBlackout = true
+        blackoutEndsAt = matchTime + duration
+        pendingLightningTimes = lightningOffsets.map { matchTime + $0 }.sorted()
+        announce(headline)
+        pushFeed(headline)
+    }
+
+    private func concludeMatch(winner: String) {
+        let ending = scenario.meta.endings.first(where: { $0.winner == winner }) ?? scenario.meta.endings[0]
+        let killerIDs = playerOrder.filter { players[$0]?.isKiller == true }
+        let titles = computeTitles()
+
+        let revealedObjs = playerOrder.compactMap { pid -> ObjectiveRevealEntry? in
+            guard let p = players[pid], let obj = p.assignedObjective else { return nil }
+            return ObjectiveRevealEntry(
+                id: pid,
+                playerName: p.displayName,
+                taskTitle: obj.title,
+                looksSuspiciousBecause: obj.looksSuspiciousBecause ?? "行为鬼祟",
+                completed: p.objectiveCompleted
+            )
+        }
+
+        let policeCharges = computePoliceCharges(winner: winner)
+
+        lastReplay = ReplayLog(
+            scenarioId: scenario.id,
+            scenarioTitle: scenario.title,
+            durationSec: max(1.0, matchTime),
+            ending: ending,
+            killerPlayerIds: killerIDs,
+            titles: titles,
+            revealedObjectives: revealedObjs,
+            policeCharges: policeCharges,
+            frames: replayFrames,
+            highlights: replayHighlights
+        )
+        roundtable = nil
+        phase = .replaySummary
+        announce("结局达成：【\(ending.title)】—— 警方双线清算与 20 倍速快闪回放开始！")
+    }
+
+    private func computePoliceCharges(winner: String) -> [PoliceChargeRecord] {
+        // Honor unbroken active secret pacts: +30 points & pardon 1 minor charge!
+        var pardonedPlayers = Set<String>()
+        for i in secretPacts.indices where secretPacts[i].status == "active" {
+            secretPacts[i].status = "honored"
+            let a = secretPacts[i].proposerId
+            let b = secretPacts[i].targetId
+            pardonedPlayers.insert(a)
+            pardonedPlayers.insert(b)
+            if var pa = players[a] { pa.score += 30; pa.stats.keptPact = true; players[a] = pa }
+            if var pb = players[b] { pb.score += 30; pb.stats.keptPact = true; players[b] = pb }
+        }
+
+        let dirtyTags: Set<String> = ["bloody", "murderWeapon", "incriminating", "stolenCandidate", "forgery", "powder", "wineStain"]
+        let dirtyStains: Set<VisualStain> = [.bloodSleeve, .sootSmoke, .whitePowder, .wineSplash]
+
+        return playerOrder.compactMap { pid -> PoliceChargeRecord? in
+            guard let p = players[pid] else { return nil }
+            let roleName = scenario.meta.roles.first(where: { $0.id == p.roleId })?.name ?? p.roleId
+            var charges: [String] = []
+
+            if p.isKiller {
+                let arrested = (winner == "innocents" || winner == "nobody")
+                let slain = (p.status == .dead)
+                if slain {
+                    charges.append("竟是原凶杀案真凶，中途死于宾客黑吃黑！")
+                } else if arrested {
+                    charges.append("谋杀\(scenario.meta.victim.name)")
+                } else {
+                    charges.append("成功嫁祸替罪羊，清晨大摇大摆离开")
+                }
+                let verdict: String
+                if slain {
+                    verdict = "💀 死于黑吃黑（原真凶）"
+                } else if arrested {
+                    verdict = "⛓ 凶杀主犯（收押）"
+                } else {
+                    verdict = "😈 完美脱身！"
+                }
+                return PoliceChargeRecord(
+                    id: pid,
+                    playerId: pid,
+                    playerName: p.displayName,
+                    roleName: roleName,
+                    isKiller: true,
+                    arrested: arrested && !slain,
+                    verdictTitle: verdict,
+                    charges: charges
+                )
+            }
+
+            // Ordinary player who killed someone ("绝境灭口" / "黑吃黑")!
+            if p.stats.killsCount > 0 {
+                if p.stats.killedRealKiller {
+                    charges.append("意外手刃了真正的凶手，但仍涉嫌故意杀人")
+                } else {
+                    charges.append("为了掩盖黑料痛下杀手灭口（\(p.stats.killsCount)人）")
+                }
+            }
+
+            // Check dirty items still held at dawn
+            for item in items.values where item.location == .player(playerId: pid) {
+                if !item.tags.isDisjoint(with: dirtyTags) {
+                    charges.append("随身携带赃证「\(item.name)」")
+                }
+            }
+            // Check visible stains
+            let myDirtyStains = p.stains.intersection(dirtyStains)
+            if !myDirtyStains.isEmpty {
+                let list = myDirtyStains.map(\.displayName).joined(separator: "、")
+                charges.append("衣物残留破绽（\(list)）")
+            }
+            // Check exposed leverage cards
+            for card in leverageCards where card.targetPlayerId == pid && card.isPresented && !card.isTorn {
+                charges.append("被当庭曝光：\(card.looksSuspiciousBecause)")
+            }
+            // Check unfinished secret task
+            if !p.objectiveCompleted {
+                let taskName = p.assignedObjective?.title ?? "私密黑料"
+                charges.append("没来得及掩盖「\(taskName)」")
+            }
+
+            // If player honored a secret pact, pardon 1 minor charge (if they didn't kill anyone)!
+            if pardonedPlayers.contains(pid) && p.stats.killsCount == 0 && !charges.isEmpty {
+                charges.removeLast()
+            }
+
+            let arrested = (winner == "nobody") || !charges.isEmpty
+            let verdict: String
+            if p.stats.killedRealKiller {
+                verdict = "⚔️ 手刃真凶（仍按重罪收押）"
+            } else if p.stats.killsCount > 0 {
+                verdict = "⛓ 灭口凶犯（重罪收押）"
+            } else if !arrested {
+                verdict = "🕊 清白脱身！"
+            } else if winner == "killer" && p.stats.wasWronglyJailed {
+                verdict = "😭 头号冤种（替凶手顶罪）"
+            } else {
+                verdict = "🚔 顺带铐走！"
+            }
+
+            return PoliceChargeRecord(
+                id: pid,
+                playerId: pid,
+                playerName: p.displayName,
+                roleName: roleName,
+                isKiller: false,
+                arrested: arrested,
+                verdictTitle: verdict,
+                charges: charges.isEmpty ? ["所有痕迹均已处理干净，警方毫无破绽可抓"] : charges
+            )
+        }
+    }
+
+    private func computeTitles() -> [TitleAward] {
+        var awards: [TitleAward] = []
+        var usedPlayers = Set<String>()
+
+        for rule in scenario.dialogues.titleRules {
+            let winnerId: String?
+            switch rule.metric {
+            case "killerWasDetective":
+                winnerId = playerOrder.first { id in
+                    guard let p = players[id] else { return false }
+                    return p.isKiller && p.stats.wasDetective
+                }
+            case "vigilanteJailbird":
+                winnerId = playerOrder.first { players[$0]?.stats.killedRealKiller == true }
+            case "betrayalMaster":
+                winnerId = playerOrder.first { players[$0]?.stats.betrayedAlly == true }
+            case "wronglyJailed":
+                winnerId = playerOrder.first { players[$0]?.stats.wasWronglyJailed == true }
+            case "mostActions":
+                winnerId = playerOrder.max { (players[$0]?.stats.actionsCount ?? 0) < (players[$1]?.stats.actionsCount ?? 0) }
+            case "mostPlants":
+                winnerId = playerOrder.filter { (players[$0]?.stats.plantsCount ?? 0) > 0 }
+                    .max { (players[$0]?.stats.plantsCount ?? 0) < (players[$1]?.stats.plantsCount ?? 0) }
+            case "clownDetective":
+                winnerId = playerOrder.first { (players[$0]?.stats.searchesFailed ?? 0) > 0 }
+            case "mostHaunts":
+                winnerId = playerOrder.filter { (players[$0]?.stats.hauntsCount ?? 0) > 0 }
+                    .max { (players[$0]?.stats.hauntsCount ?? 0) < (players[$1]?.stats.hauntsCount ?? 0) }
+            default:
+                winnerId = nil
+            }
+
+            if let wid = winnerId, !usedPlayers.contains(wid), let p = players[wid] {
+                usedPlayers.insert(wid)
+                let roleName = scenario.meta.roles.first(where: { $0.id == p.roleId })?.name ?? p.roleId
+                awards.append(TitleAward(
+                    id: rule.id,
+                    playerId: wid,
+                    playerName: p.displayName,
+                    roleName: roleName,
+                    title: rule.title,
+                    description: rule.description
+                ))
+            }
+        }
+        return awards
+    }
+
+    private func recordReplayFrame() {
+        let actors = playerOrder.compactMap { id -> ReplayFrame.ActorPos? in
+            guard let p = players[id] else { return nil }
+            return ReplayFrame.ActorPos(playerId: id, x: p.x, y: p.y, status: p.status, roomId: p.roomId)
+        }
+        replayFrames.append(ReplayFrame(t: matchTime, actors: actors, isBlackout: isBlackout, isLightning: isLightningFlash))
+    }
+
+    private func recordHighlight(kind: String, actor: String?, target: String?, item: String?, x: Double, y: Double) {
+        let tpl = scenario.dialogues.replayTemplates[kind] ?? "{actor} 进行了操作"
+        var text = tpl
+            .replacingOccurrences(of: "{actor}", with: actor ?? "某人")
+            .replacingOccurrences(of: "{target}", with: target ?? "对方")
+            .replacingOccurrences(of: "{item}", with: item ?? "神秘物件")
+        if text.count > 44 {
+            text = String(text.prefix(44)) + "…"
+        }
+        replayHighlights.append(ReplayHighlight(id: nextHighlightID, t: matchTime, kind: kind, text: text, x: x, y: y))
+        nextHighlightID += 1
+    }
+
+    // MARK: - Helpers
+
+    private func appendDecal(_ d: DecalRecord) {
+        decals.append(d)
+        nextDecalID += 1
+        if decals.count > maxDecals {
+            decals.removeFirst(decals.count - maxDecals)
+        }
+    }
+
+    private func addStain(_ stain: VisualStain, to playerId: String) {
+        guard var p = players[playerId] else { return }
+        p.stains.insert(stain)
+        players[playerId] = p
+    }
+
+    private func bumpAction(_ playerId: String) {
+        guard var p = players[playerId] else { return }
+        p.stats.actionsCount += 1
+        players[playerId] = p
+    }
+
+    private func bumpPlant(_ playerId: String) {
+        guard var p = players[playerId] else { return }
+        p.stats.plantsCount += 1
+        p.stats.actionsCount += 1
+        players[playerId] = p
+    }
+
+    private func announce(_ text: String) {
+        activeAnnouncement = text
+        announcementEndsAt = matchTime + 5.0
+    }
+
+    private func pushFeed(_ text: String) {
+        feedMessages.append(text)
+        if feedMessages.count > 24 {
+            feedMessages.removeFirst(feedMessages.count - 24)
+        }
+    }
+
+    private func findRoom(at pt: Point2D) -> RoomDef? {
+        scenario.map.rooms.first { $0.contains(point: pt, tileSize: scenario.map.tileSize) }
+    }
+
+    private func isFloorItem(_ item: EvidenceItem) -> Bool {
+        if case .floor = item.location { return true }
+        return false
+    }
+
+    private func clamp(_ value: Double, min lo: Double, max hi: Double) -> Double {
+        Swift.max(lo, Swift.min(hi, value))
+    }
+}

@@ -1,0 +1,1152 @@
+import SpriteKit
+import AppKit
+import GameCore
+
+public final class WorldScene: SKScene {
+    private let scenario: ScenarioPack
+    private let walls: [Segment2D]
+    private var localPlayerId: String?
+    private var latestSnapshot: GameSnapshot?
+    private var speakingPlayerIds: Set<String> = []
+
+    private let mapLayer = SKNode()
+    private let decalLayer = SKNode()
+    private let itemLayer = SKNode()
+    private let actorLayer = SKNode()
+    private let fogLayer = SKNode()
+    private let silhouetteLayer = SKNode()
+    private let guidanceLayer = SKNode()
+    private let worldCamera = SKCameraNode()
+
+    private var doorNodes: [String: SKSpriteNode] = [:]
+    private var actorNodes: [String: SKNode] = [:]
+    private var itemNodes: [String: SKSpriteNode] = [:]
+    private var renderedDecalIDs: Set<Int> = []
+    private var fogShapeNode = SKShapeNode()
+    private var lightningOverlay = SKSpriteNode()
+    private var roomLabels: [SKLabelNode] = []
+
+    // Private Task Guidance & In-World Prompt Nodes (visible ONLY to local player!)
+    private let targetBeaconNode = SKShapeNode(circleOfRadius: 22)
+    private let targetBadgeLabel = SKLabelNode()
+    private let guideArrowContainer = SKNode()
+    private let guideArrowNode = SKShapeNode()
+    private let guideDistanceLabel = SKLabelNode()
+    private let promptBgNode = SKShapeNode()
+    private let promptLabel = SKLabelNode()
+    private let progressBgNode = SKShapeNode()
+    private let progressFillNode = SKSpriteNode()
+    private let progressStatusLabel = SKLabelNode()
+
+    // Sleek camera-attached private mini-map (shows layout + ONLY self + own task dot!)
+    private let miniMapNode = SKNode()
+    private let miniMapSelfDot = SKShapeNode(circleOfRadius: 3.5)
+    private let miniMapTaskDot = SKShapeNode(circleOfRadius: 4.0)
+    private let miniMapWidth: CGFloat = 176
+    private var miniMapScale: CGFloat = 0.11
+
+    // Atmospheric rain overlay + SFX edge detectors
+    private let rainLayer = SKNode()
+    private var rainDrops: [SKSpriteNode] = []
+    private var wasLightning = false
+    private var wasWitnessPaused = false
+    private var wasObjectiveDone = false
+    private var prevLeverageCount = 0
+    private var prevTaskProgress: Double = 0
+    private let cameraFlashOverlay = SKSpriteNode(color: .white, size: CGSize(width: 2400, height: 1800))
+
+    public var onSnapPhoto: (() -> Void)?
+    public var onConfrontDemand: (() -> Void)?
+    public var onConfrontForgive: (() -> Void)?
+    public var onProposePact: (() -> Void)?
+
+    // Input state
+    private var pressedKeys: Set<UInt16> = []
+    private var moveTimer: TimeInterval = 0
+    private var lastMoveLogTime: TimeInterval = 0
+    nonisolated(unsafe) private var keyDownMonitor: Any?
+    nonisolated(unsafe) private var keyUpMonitor: Any?
+    public var onMoveInput: ((Double, Double) -> Void)?
+    public var onPrimaryAction: (() -> Void)?
+    public var onHideToggle: (() -> Void)?
+    public var onLockDoor: (() -> Void)?
+    public var onWipeSelf: (() -> Void)?
+    public var onPlantPocket: (() -> Void)?
+    public var onKillNearest: (() -> Void)?
+    public var onRingBell: (() -> Void)?
+    public var onCancelTask: (() -> Void)?
+    public var onToggleMic: (() -> Void)?
+
+    private var actorTextureCache: [String: SKTexture] = [:]
+
+    public init(scenario: ScenarioPack, size: CGSize) {
+        self.scenario = scenario
+        self.walls = VisibilitySystem.buildWallSegments(from: scenario.map)
+        super.init(size: size)
+        self.scaleMode = .resizeFill
+        self.isUserInteractionEnabled = true
+        self.backgroundColor = PixelArtFactory.color(hex: "#0D1016")
+    }
+
+    deinit {
+        if let m = keyDownMonitor {
+            NSEvent.removeMonitor(m)
+        }
+        if let m = keyUpMonitor {
+            NSEvent.removeMonitor(m)
+        }
+    }
+
+    required init?(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    public override func didMove(to view: SKView) {
+        removeAllChildren()
+        addChild(mapLayer)
+        addChild(decalLayer)
+        addChild(itemLayer)
+        addChild(actorLayer)
+        addChild(fogLayer)
+        addChild(silhouetteLayer)
+        addChild(guidanceLayer)
+        addChild(worldCamera)
+        self.camera = worldCamera
+
+        buildStaticManor()
+        buildPrivateGuidanceNodes()
+        buildMiniMap()
+        buildRainOverlay()
+
+        cameraFlashOverlay.alpha = 0
+        cameraFlashOverlay.zPosition = 98
+        worldCamera.addChild(cameraFlashOverlay)
+
+        fogShapeNode.strokeColor = .clear
+        fogShapeNode.fillColor = NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.06, alpha: 0.78)
+        fogShapeNode.zPosition = 50
+        fogLayer.addChild(fogShapeNode)
+
+        lightningOverlay = SKSpriteNode(
+            color: PixelArtFactory.color(hex: "#DDF0FF", alpha: 0.0),
+            size: CGSize(width: scenario.map.worldWidth * 2, height: scenario.map.worldHeight * 2)
+        )
+        lightningOverlay.position = CGPoint(x: scenario.map.worldWidth * 0.5, y: scenario.map.worldHeight * 0.5)
+        lightningOverlay.zPosition = 60
+        fogLayer.addChild(lightningOverlay)
+
+        worldCamera.setScale(0.72)
+        positionMiniMap()
+        installKeyboardMonitors()
+        GameLogger.shared.info("RENDER", "WorldScene didMove完成，地图尺寸=\(Int(scenario.map.worldWidth))x\(Int(scenario.map.worldHeight))，已安装全局键盘监听器")
+    }
+
+    public override func didChangeSize(_ oldSize: CGSize) {
+        super.didChangeSize(oldSize)
+        positionMiniMap()
+    }
+
+    private func buildMiniMap() {
+        miniMapNode.removeAllChildren()
+        miniMapNode.zPosition = 90
+        let scale = miniMapWidth / CGFloat(max(1.0, scenario.map.worldWidth))
+        miniMapScale = scale
+        let mapH = CGFloat(scenario.map.worldHeight) * scale
+
+        let bg = SKShapeNode(rect: CGRect(x: -6, y: -6, width: miniMapWidth + 12, height: mapH + 22), cornerRadius: 6)
+        bg.fillColor = NSColor(calibratedRed: 0.04, green: 0.05, blue: 0.08, alpha: 0.82)
+        bg.strokeColor = PixelArtFactory.color(hex: "#D7B96B", alpha: 0.65)
+        bg.lineWidth = 1.5
+        miniMapNode.addChild(bg)
+
+        let title = SKLabelNode(text: "小地图（仅显示自己与任务）")
+        title.fontName = "Menlo-Bold"
+        title.fontSize = 7.5
+        title.fontColor = PixelArtFactory.color(hex: "#FFE082", alpha: 0.9)
+        title.horizontalAlignmentMode = .left
+        title.position = CGPoint(x: 0, y: mapH + 4)
+        miniMapNode.addChild(title)
+
+        let ts = scenario.map.tileSize
+        for room in scenario.map.rooms {
+            let r = room.worldRect(tileSize: ts)
+            let rect = CGRect(
+                x: CGFloat(r.minX) * scale,
+                y: CGFloat(r.minY) * scale,
+                width: CGFloat(r.maxX - r.minX) * scale,
+                height: CGFloat(r.maxY - r.minY) * scale
+            )
+            let node = SKShapeNode(rect: rect)
+            node.fillColor = room.isBasement
+                ? PixelArtFactory.color(hex: "#263238", alpha: 0.9)
+                : PixelArtFactory.color(hex: "#3E342E", alpha: 0.85)
+            node.strokeColor = PixelArtFactory.color(hex: "#908172", alpha: 0.7)
+            node.lineWidth = 0.8
+            miniMapNode.addChild(node)
+        }
+
+        miniMapTaskDot.fillColor = PixelArtFactory.color(hex: "#FFD54F")
+        miniMapTaskDot.strokeColor = .white
+        miniMapTaskDot.lineWidth = 1
+        miniMapTaskDot.zPosition = 92
+        miniMapTaskDot.isHidden = true
+        miniMapNode.addChild(miniMapTaskDot)
+
+        miniMapSelfDot.fillColor = PixelArtFactory.color(hex: "#4FC3F7")
+        miniMapSelfDot.strokeColor = .white
+        miniMapSelfDot.lineWidth = 1
+        miniMapSelfDot.zPosition = 93
+        miniMapSelfDot.isHidden = true
+        miniMapNode.addChild(miniMapSelfDot)
+
+        worldCamera.addChild(miniMapNode)
+    }
+
+    private func buildRainOverlay() {
+        rainLayer.removeAllChildren()
+        rainDrops.removeAll()
+        rainLayer.zPosition = 70
+        for _ in 0..<28 {
+            let drop = SKSpriteNode(
+                color: PixelArtFactory.color(hex: "#B0D4F1", alpha: CGFloat.random(in: 0.12...0.28)),
+                size: CGSize(width: 1.5, height: CGFloat.random(in: 14...26))
+            )
+            drop.zRotation = -0.28
+            drop.position = CGPoint(
+                x: CGFloat.random(in: -560...560),
+                y: CGFloat.random(in: -380...380)
+            )
+            rainLayer.addChild(drop)
+            rainDrops.append(drop)
+        }
+        worldCamera.addChild(rainLayer)
+    }
+
+    private func updateRain() {
+        for drop in rainDrops {
+            drop.position.x -= 4.2
+            drop.position.y -= 14.5
+            if drop.position.y < -400 || drop.position.x < -580 {
+                drop.position.x = CGFloat.random(in: -480...620)
+                drop.position.y = CGFloat.random(in: 360...440)
+            }
+        }
+    }
+
+    private func positionMiniMap() {
+        let mapH = CGFloat(scenario.map.worldHeight) * miniMapScale
+        let halfW = size.width * 0.5 * worldCamera.xScale
+        let halfH = size.height * 0.5 * worldCamera.yScale
+        miniMapNode.setScale(worldCamera.xScale)
+        miniMapNode.position = CGPoint(
+            x: halfW - (miniMapWidth + 16) * worldCamera.xScale,
+            y: halfH - (mapH + 28) * worldCamera.yScale
+        )
+    }
+
+    public override func willMove(from view: SKView) {
+        super.willMove(from: view)
+        removeKeyboardMonitors()
+    }
+
+    private func installKeyboardMonitors() {
+        removeKeyboardMonitors()
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if self.isTypingInTextField() { return event }
+            let handled = self.handleKeyDownEvent(event)
+            return handled ? nil : event
+        }
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            guard let self else { return event }
+            if self.isTypingInTextField() { return event }
+            let handled = self.handleKeyUpEvent(event)
+            return handled ? nil : event
+        }
+    }
+
+    private func removeKeyboardMonitors() {
+        if let m = keyDownMonitor {
+            NSEvent.removeMonitor(m)
+            keyDownMonitor = nil
+        }
+        if let m = keyUpMonitor {
+            NSEvent.removeMonitor(m)
+            keyUpMonitor = nil
+        }
+        pressedKeys.removeAll()
+    }
+
+    private func isTypingInTextField() -> Bool {
+        guard let responder = NSApp.keyWindow?.firstResponder else { return false }
+        return responder is NSTextView || responder is NSTextField
+    }
+
+    public func updateState(snapshot: GameSnapshot, localPlayerId: String?, speakingPlayerIds: Set<String> = []) {
+        if let prevPhase = latestSnapshot?.phase, prevPhase != snapshot.phase {
+            GameLogger.shared.info("RENDER", "场景阶段切换: \(prevPhase.rawValue) -> \(snapshot.phase.rawValue)")
+            if snapshot.phase == .roundtable {
+                SoundManager.shared.play(.bell, volume: 0.72)
+            }
+            if snapshot.phase != .freeRoam {
+                pressedKeys.removeAll()
+            }
+        }
+        // Edge-triggered atmospheric & stealth SFX!
+        if snapshot.isLightningFlash && !wasLightning {
+            SoundManager.shared.play(.thunder, volume: 0.85)
+        }
+        wasLightning = snapshot.isLightningFlash
+
+        let nowPaused = snapshot.activeTaskProgress?.isPausedByWitness ?? false
+        if nowPaused && !wasWitnessPaused {
+            SoundManager.shared.play(.witnessPause, volume: 0.9)
+            progressBgNode.run(.sequence([
+                .moveBy(x: 6, y: 0, duration: 0.04),
+                .moveBy(x: -12, y: 0, duration: 0.04),
+                .moveBy(x: 6, y: 0, duration: 0.04)
+            ]))
+        }
+        wasWitnessPaused = nowPaused
+
+        let myDone = snapshot.players.first(where: { $0.id == localPlayerId })?.objectiveCompleted ?? false
+        if myDone && !wasObjectiveDone && latestSnapshot != nil {
+            SoundManager.shared.play(.taskComplete, volume: 0.7)
+        }
+        wasObjectiveDone = myDone
+
+        let myLevCount = snapshot.leverageCards.filter { $0.holderId == localPlayerId && !$0.isTorn }.count
+        if myLevCount > prevLeverageCount {
+            SoundManager.shared.play(.shutterLeverage, volume: 0.85)
+            cameraFlashOverlay.alpha = 0.78
+            cameraFlashOverlay.run(.fadeOut(withDuration: 0.25))
+        }
+        prevLeverageCount = myLevCount
+
+        let curProg = snapshot.activeTaskProgress?.progress ?? 0
+        if curProg > prevTaskProgress + 0.12,
+           let me = snapshot.players.first(where: { $0.id == localPlayerId }) {
+            spawnTaskSparks(at: CGPoint(x: me.x, y: me.y))
+            SoundManager.shared.play(.click, volume: 0.55)
+        }
+        prevTaskProgress = curProg
+
+        self.latestSnapshot = snapshot
+        self.localPlayerId = localPlayerId
+        self.speakingPlayerIds = speakingPlayerIds
+        syncDoors(snapshot.doors)
+        syncDecals(snapshot.decals)
+        syncItems(snapshot.items)
+        syncActors(snapshot.players, isBlackout: snapshot.isBlackout)
+        syncSilhouettes(snapshot.silhouettes, isFlash: snapshot.isLightningFlash)
+        updateFog(snapshot: snapshot)
+        updatePrivateGuidanceAndPrompt(snapshot: snapshot)
+        updateMiniMap(snapshot: snapshot)
+    }
+
+    private func updateMiniMap(snapshot: GameSnapshot) {
+        let show = (snapshot.phase == .freeRoam)
+        miniMapNode.isHidden = !show
+        guard show else { return }
+        if let me = snapshot.players.first(where: { $0.id == localPlayerId }), me.x >= 0 {
+            miniMapSelfDot.position = CGPoint(x: CGFloat(me.x) * miniMapScale, y: CGFloat(me.y) * miniMapScale)
+            miniMapSelfDot.isHidden = false
+        } else {
+            miniMapSelfDot.isHidden = true
+        }
+        if let g = snapshot.taskGuidance {
+            miniMapTaskDot.position = CGPoint(x: CGFloat(g.targetX) * miniMapScale, y: CGFloat(g.targetY) * miniMapScale)
+            miniMapTaskDot.isHidden = false
+        } else {
+            miniMapTaskDot.isHidden = true
+        }
+    }
+
+    private func buildPrivateGuidanceNodes() {
+        guidanceLayer.zPosition = 75
+
+        // Pulsing gold beacon over target location (rendered ABOVE fog so player knows where to go!)
+        targetBeaconNode.strokeColor = PixelArtFactory.color(hex: "#FFD54F")
+        targetBeaconNode.fillColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.16)
+        targetBeaconNode.lineWidth = 2.5
+        targetBeaconNode.isHidden = true
+        let pulse = SKAction.repeatForever(.sequence([
+            .scale(to: 1.25, duration: 0.6),
+            .scale(to: 0.92, duration: 0.6)
+        ]))
+        targetBeaconNode.run(pulse)
+        guidanceLayer.addChild(targetBeaconNode)
+
+        targetBadgeLabel.fontName = "Menlo-Bold"
+        targetBadgeLabel.fontSize = 10
+        targetBadgeLabel.fontColor = PixelArtFactory.color(hex: "#FFE082")
+        targetBadgeLabel.isHidden = true
+        guidanceLayer.addChild(targetBadgeLabel)
+
+        // Orbiting golden directional arrow around the player pointing to task target
+        let arrowPath = CGMutablePath()
+        arrowPath.move(to: CGPoint(x: 12, y: 0))
+        arrowPath.addLine(to: CGPoint(x: -6, y: 7))
+        arrowPath.addLine(to: CGPoint(x: -2, y: 0))
+        arrowPath.addLine(to: CGPoint(x: -6, y: -7))
+        arrowPath.closeSubpath()
+        guideArrowNode.path = arrowPath
+        guideArrowNode.fillColor = PixelArtFactory.color(hex: "#FFD54F")
+        guideArrowNode.strokeColor = PixelArtFactory.color(hex: "#1B1306")
+        guideArrowNode.lineWidth = 1.5
+        guideArrowContainer.addChild(guideArrowNode)
+        guideArrowContainer.isHidden = true
+        guidanceLayer.addChild(guideArrowContainer)
+
+        guideDistanceLabel.fontName = "Menlo-Bold"
+        guideDistanceLabel.fontSize = 9
+        guideDistanceLabel.fontColor = PixelArtFactory.color(hex: "#FFE082")
+        guideDistanceLabel.isHidden = true
+        guidanceLayer.addChild(guideDistanceLabel)
+
+        // In-world floating keycap prompt above player (no mouse clicking needed!)
+        promptBgNode.fillColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.09, alpha: 0.9)
+        promptBgNode.strokeColor = PixelArtFactory.color(hex: "#FFD54F")
+        promptBgNode.lineWidth = 1.5
+        promptBgNode.isHidden = true
+        guidanceLayer.addChild(promptBgNode)
+
+        promptLabel.fontName = "Menlo-Bold"
+        promptLabel.fontSize = 10
+        promptLabel.fontColor = .white
+        promptLabel.verticalAlignmentMode = .center
+        promptBgNode.addChild(promptLabel)
+
+        // Stealth Task Progress Bar (visible strictly to local player!)
+        progressBgNode.path = CGPath(roundedRect: CGRect(x: -54, y: -8, width: 108, height: 14), cornerWidth: 3, cornerHeight: 3, transform: nil)
+        progressBgNode.fillColor = NSColor(calibratedRed: 0.04, green: 0.04, blue: 0.06, alpha: 0.92)
+        progressBgNode.strokeColor = PixelArtFactory.color(hex: "#FFD54F")
+        progressBgNode.lineWidth = 1.5
+        progressBgNode.isHidden = true
+        guidanceLayer.addChild(progressBgNode)
+
+        progressFillNode.anchorPoint = CGPoint(x: 0, y: 0.5)
+        progressFillNode.position = CGPoint(x: -50, y: -1)
+        progressFillNode.size = CGSize(width: 100, height: 8)
+        progressFillNode.color = PixelArtFactory.color(hex: "#FFD54F")
+        progressBgNode.addChild(progressFillNode)
+
+        progressStatusLabel.fontName = "Menlo-Bold"
+        progressStatusLabel.fontSize = 9
+        progressStatusLabel.fontColor = PixelArtFactory.color(hex: "#FFE082")
+        progressStatusLabel.position = CGPoint(x: 0, y: 12)
+        progressBgNode.addChild(progressStatusLabel)
+    }
+
+    private func updatePrivateGuidanceAndPrompt(snapshot: GameSnapshot) {
+        guard snapshot.phase == .freeRoam,
+              let me = snapshot.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else {
+            targetBeaconNode.isHidden = true
+            targetBadgeLabel.isHidden = true
+            guideArrowContainer.isHidden = true
+            guideDistanceLabel.isHidden = true
+            promptBgNode.isHidden = true
+            progressBgNode.isHidden = true
+            return
+        }
+
+        // 1. Task Guidance Beacon + Orbiting Arrow
+        if let g = snapshot.taskGuidance {
+            let target = CGPoint(x: g.targetX, y: g.targetY)
+            targetBeaconNode.position = target
+            targetBeaconNode.isHidden = false
+            targetBadgeLabel.text = "🎯 \(g.targetLabel)"
+            targetBadgeLabel.position = CGPoint(x: target.x, y: target.y + 28)
+            targetBadgeLabel.isHidden = false
+
+            let dx = g.targetX - me.x
+            let dy = g.targetY - me.y
+            let dist = hypot(dx, dy)
+            if dist > 64 {
+                let angle = atan2(dy, dx)
+                let orbitR: Double = 46.0
+                guideArrowContainer.position = CGPoint(x: me.x + cos(angle) * orbitR, y: me.y + sin(angle) * orbitR)
+                guideArrowContainer.zRotation = CGFloat(angle)
+                guideArrowContainer.isHidden = false
+                let meters = max(1, Int(dist / 24.0))
+                guideDistanceLabel.text = "\(g.targetRoomName) \(meters)m"
+                guideDistanceLabel.position = CGPoint(x: me.x, y: me.y - 36)
+                guideDistanceLabel.isHidden = false
+            } else {
+                guideArrowContainer.isHidden = true
+                guideDistanceLabel.isHidden = true
+            }
+        } else {
+            targetBeaconNode.isHidden = true
+            targetBadgeLabel.isHidden = true
+            guideArrowContainer.isHidden = true
+            guideDistanceLabel.isHidden = true
+        }
+
+        // 2. Stealth Progress Bar (pauses & flashes crimson when a witness walks in!)
+        if let prog = snapshot.activeTaskProgress, (prog.isActivelyChanneling || prog.progress > 0.01) {
+            progressBgNode.isHidden = false
+            progressBgNode.position = CGPoint(x: me.x, y: me.y + 54)
+            let clamped = CGFloat(max(0.0, min(1.0, prog.progress)))
+            progressFillNode.size = CGSize(width: max(2, 100 * clamped), height: 8)
+            let pct = Int(clamped * 100)
+            if prog.isPausedByWitness {
+                progressBgNode.strokeColor = PixelArtFactory.color(hex: "#FF3B30")
+                progressFillNode.color = PixelArtFactory.color(hex: "#FF3B30")
+                progressStatusLabel.text = "⚠️ 有人来了！任务暂停 \(pct)%"
+                progressStatusLabel.fontColor = PixelArtFactory.color(hex: "#FF8A80")
+            } else if prog.isActivelyChanneling {
+                progressBgNode.strokeColor = PixelArtFactory.color(hex: "#FFD54F")
+                progressFillNode.color = PixelArtFactory.color(hex: "#FFD54F")
+                progressStatusLabel.text = "正在悄悄执行任务… \(pct)%"
+                progressStatusLabel.fontColor = PixelArtFactory.color(hex: "#FFE082")
+            } else {
+                progressBgNode.strokeColor = PixelArtFactory.color(hex: "#90A4AE")
+                progressFillNode.color = PixelArtFactory.color(hex: "#90A4AE")
+                progressStatusLabel.text = "已保存进度 \(pct)% · 返回按[F]继续"
+                progressStatusLabel.fontColor = PixelArtFactory.color(hex: "#CFD8DC")
+            }
+        } else {
+            progressBgNode.isHidden = true
+        }
+
+        // 3. Nearest Context Key Prompt (pure keyboard interaction!)
+        var promptText: String? = nil
+        if let g = snapshot.taskGuidance, hypot(g.targetX - me.x, g.targetY - me.y) <= 104 {
+            if let prog = snapshot.activeTaskProgress, prog.isPausedByWitness {
+                promptText = "⏸ 等旁边人离开后自动继续"
+            } else if let prog = snapshot.activeTaskProgress, prog.isActivelyChanneling {
+                promptText = "连按 [F] 加速！(\(Int(prog.progress * 100))%) · [Esc] 假装路过"
+            } else if let prog = snapshot.activeTaskProgress, prog.progress > 0.01 {
+                promptText = "[F] 继续任务 (\(Int(prog.progress * 100))%)"
+            } else {
+                promptText = g.actionHint
+            }
+        } else if let nearTarget = snapshot.players.first(where: { $0.id != me.id && $0.status == .alive && $0.x >= 0 && hypot($0.x - me.x, $0.y - me.y) <= 105 }) {
+            let hasPhoto = snapshot.leverageCards.contains { $0.holderId == me.id && $0.targetPlayerId == nearTarget.id && !$0.isTorn }
+            if hasPhoto {
+                promptText = "📸 [1]勒索  [2]撕照放过  [3]血契  [K]灭口"
+            } else {
+                promptText = "[C]抓拍  [G]偷塞  [3]血契  [K]灭口"
+            }
+        } else if let item = snapshot.items.first(where: {
+            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - me.x, iy - me.y) <= 84 }
+            return false
+        }) {
+            promptText = "[F] 捡起「\(item.name)」"
+        } else if snapshot.decals.contains(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
+            promptText = "[F] 擦除地上污渍"
+        } else if let c = scenario.map.containers.first(where: { $0.canHidePlayer && hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
+            promptText = me.isHidden ? "[Space] 钻出\(c.name)" : "[Space] 躲进\(c.name)"
+        } else if let d = scenario.map.doors.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
+            let locked = snapshot.doors.first(where: { $0.id == d.id })?.isLocked ?? false
+            promptText = locked ? "[L] 解锁\(d.name)" : "[L] 反锁\(d.name)"
+        }
+
+        if let text = promptText {
+            promptLabel.text = text
+            let width = max(120, CGFloat(text.count) * 11 + 22)
+            promptBgNode.path = CGPath(roundedRect: CGRect(x: -width * 0.5, y: -11, width: width, height: 22), cornerWidth: 4, cornerHeight: 4, transform: nil)
+            promptBgNode.position = CGPoint(x: me.x, y: me.y + 38)
+            promptBgNode.isHidden = false
+        } else {
+            promptBgNode.isHidden = true
+        }
+    }
+
+    private func buildStaticManor() {
+        let ts = scenario.map.tileSize
+
+        // Rooms
+        for room in scenario.map.rooms {
+            let r = room.worldRect(tileSize: ts)
+            let w = r.maxX - r.minX
+            let h = r.maxY - r.minY
+            let floorHex: String
+            switch room.floorStyle {
+            case "carpet_red": floorHex = "#4E2428"
+            case "wood_dark": floorHex = "#3A2C22"
+            case "wood_warm": floorHex = "#4B3829"
+            case "runner_green": floorHex = "#2A3E36"
+            case "tile_stone": floorHex = "#3D4249"
+            case "stone_cold": floorHex = "#2A2F38"
+            default: floorHex = "#35353B"
+            }
+
+            let floorNode = SKSpriteNode(color: PixelArtFactory.color(hex: floorHex), size: CGSize(width: w, height: h))
+            floorNode.position = CGPoint(x: r.minX + w * 0.5, y: r.minY + h * 0.5)
+            floorNode.zPosition = 0
+            mapLayer.addChild(floorNode)
+
+            // Subtle pixel floor tile grid lines
+            let gridPath = CGMutablePath()
+            for gx in stride(from: r.minX, through: r.maxX, by: ts) {
+                gridPath.move(to: CGPoint(x: gx, y: r.minY))
+                gridPath.addLine(to: CGPoint(x: gx, y: r.maxY))
+            }
+            for gy in stride(from: r.minY, through: r.maxY, by: ts) {
+                gridPath.move(to: CGPoint(x: r.minX, y: gy))
+                gridPath.addLine(to: CGPoint(x: r.maxX, y: gy))
+            }
+            let grid = SKShapeNode(path: gridPath)
+            grid.strokeColor = NSColor(white: 0.0, alpha: 0.16)
+            grid.lineWidth = 1
+            grid.zPosition = 1
+            mapLayer.addChild(grid)
+
+            // Room name label
+            let label = SKLabelNode(text: room.name)
+            label.fontName = "Menlo-Bold"
+            label.fontSize = 11
+            label.fontColor = NSColor(white: 0.92, alpha: 0.55)
+            label.position = CGPoint(x: r.minX + w * 0.5, y: r.maxY - 18)
+            label.zPosition = 4
+            mapLayer.addChild(label)
+            roomLabels.append(label)
+        }
+
+        // Walls (drawn from exact VisibilitySystem segments!)
+        for seg in walls {
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: seg.a.x, y: seg.a.y))
+            p.addLine(to: CGPoint(x: seg.b.x, y: seg.b.y))
+            let wallNode = SKShapeNode(path: p)
+            wallNode.strokeColor = PixelArtFactory.color(hex: "#191512")
+            wallNode.lineWidth = 7
+            wallNode.lineCap = .square
+            wallNode.zPosition = 6
+            mapLayer.addChild(wallNode)
+
+            let topRim = SKShapeNode(path: p)
+            topRim.strokeColor = PixelArtFactory.color(hex: "#46392E")
+            topRim.lineWidth = 3
+            topRim.lineCap = .square
+            topRim.zPosition = 7
+            mapLayer.addChild(topRim)
+        }
+
+        // Doors
+        for d in scenario.map.doors {
+            let sprite = SKSpriteNode(
+                color: PixelArtFactory.color(hex: "#6B543E", alpha: 0.45),
+                size: CGSize(width: d.width, height: max(8, d.isHorizontal ? 10 : d.height))
+            )
+            sprite.position = CGPoint(x: d.x, y: d.y)
+            sprite.zPosition = 8
+            mapLayer.addChild(sprite)
+            doorNodes[d.id] = sprite
+        }
+
+        // Containers (Safe, Desk, Wardrobes, Bag)
+        for c in scenario.map.containers {
+            let colHex: String
+            switch c.kind {
+            case "safe": colHex = "#37474F"
+            case "wardrobe": colHex = "#5D4037"
+            case "trunk": colHex = "#6D4C41"
+            default: colHex = "#795548"
+            }
+            let box = SKSpriteNode(color: PixelArtFactory.color(hex: colHex), size: CGSize(width: 28, height: 24))
+            box.position = CGPoint(x: c.x, y: c.y)
+            box.zPosition = 10
+            mapLayer.addChild(box)
+
+            let border = SKShapeNode(rectOf: CGSize(width: 28, height: 24))
+            border.strokeColor = c.canHidePlayer ? PixelArtFactory.color(hex: "#D7B96B") : PixelArtFactory.color(hex: "#261B16")
+            border.lineWidth = 2
+            border.zPosition = 11
+            box.addChild(border)
+
+            let tag = SKLabelNode(text: c.canHidePlayer ? "🗄" : "📦")
+            tag.fontSize = 11
+            tag.verticalAlignmentMode = .center
+            tag.zPosition = 12
+            box.addChild(tag)
+        }
+
+        // Fixtures (Fireplace, Clock, Bell, Fusebox, ShoeRack, Vent, Gramophone)
+        for f in scenario.map.fixtures {
+            let emoji: String
+            let tint: String
+            switch f.kind {
+            case "fireplace": emoji = "🔥"; tint = "#BF360C"
+            case "clock": emoji = "🕰"; tint = "#8D6E63"
+            case "bell": emoji = "🔔"; tint = "#FBC02D"
+            case "fusebox": emoji = "⚡️"; tint = "#455A64"
+            case "shoeRack": emoji = "👢"; tint = "#6D4C41"
+            case "vent": emoji = "🕳"; tint = "#263238"
+            case "objectiveDesk": emoji = "📜"; tint = "#A1887F"
+            default: emoji = "📻"; tint = "#546E7A"
+            }
+            let base = SKSpriteNode(color: PixelArtFactory.color(hex: tint), size: CGSize(width: 26, height: 22))
+            base.position = CGPoint(x: f.x, y: f.y)
+            base.zPosition = 10
+            mapLayer.addChild(base)
+
+            let icon = SKLabelNode(text: emoji)
+            icon.fontSize = 13
+            icon.verticalAlignmentMode = .center
+            icon.zPosition = 12
+            base.addChild(icon)
+
+            if f.kind == "bell" {
+                // Big Oak Roundtable visual under the bell
+                let table = SKShapeNode(ellipseOf: CGSize(width: 112, height: 64))
+                table.fillColor = PixelArtFactory.color(hex: "#3E2723")
+                table.strokeColor = PixelArtFactory.color(hex: "#D7B96B")
+                table.lineWidth = 2
+                table.position = CGPoint(x: f.x, y: f.y)
+                table.zPosition = 3
+                mapLayer.addChild(table)
+            }
+        }
+
+        // Victim Corpse on Study Persian Rug
+        let v = scenario.meta.victim
+        let corpse = SKSpriteNode(texture: PixelArtFactory.makeCorpseTexture())
+        corpse.size = CGSize(width: 48, height: 24)
+        corpse.position = CGPoint(x: v.x, y: v.y)
+        corpse.zPosition = 14
+        mapLayer.addChild(corpse)
+
+        let skull = SKLabelNode(text: "维克多(死者)")
+        skull.fontName = "Menlo-Bold"
+        skull.fontSize = 9
+        skull.fontColor = PixelArtFactory.color(hex: "#FF8A80")
+        skull.position = CGPoint(x: v.x, y: v.y + 18)
+        skull.zPosition = 15
+        mapLayer.addChild(skull)
+    }
+
+    private func syncDoors(_ states: [DoorState]) {
+        for ds in states {
+            guard let node = doorNodes[ds.id] else { continue }
+            if ds.isLocked {
+                node.color = PixelArtFactory.color(hex: "#C62828", alpha: 0.92)
+            } else {
+                node.color = PixelArtFactory.color(hex: "#6B543E", alpha: 0.25)
+            }
+        }
+    }
+
+    private func syncDecals(_ decals: [DecalRecord]) {
+        let currentIDs = Set(decals.map(\.id))
+        // Remove wiped decals
+        decalLayer.children.forEach { child in
+            if let name = child.name, let id = Int(name), !currentIDs.contains(id) {
+                child.removeFromParent()
+                renderedDecalIDs.remove(id)
+            }
+        }
+        for d in decals where !renderedDecalIDs.contains(d.id) {
+            renderedDecalIDs.insert(d.id)
+            let node: SKNode
+            switch d.kind {
+            case "bloodPool", "fakeBlood":
+                let n = SKShapeNode(ellipseOf: CGSize(width: 22, height: 14))
+                n.fillColor = PixelArtFactory.color(hex: d.colorHex, alpha: CGFloat(d.opacity))
+                n.strokeColor = .clear
+                node = n
+            case "powder":
+                let n = SKShapeNode(circleOfRadius: 8)
+                n.fillColor = PixelArtFactory.color(hex: d.colorHex, alpha: 0.72)
+                n.strokeColor = .clear
+                node = n
+            default:
+                // Footprint shape depends on shoeType!
+                let sz: CGSize
+                switch d.shoeType {
+                case .boot: sz = CGSize(width: 6, height: 8)
+                case .heel: sz = CGSize(width: 3, height: 4)
+                case .slipper: sz = CGSize(width: 5, height: 6)
+                case .none: sz = CGSize(width: 5, height: 5)
+                }
+                let n = SKSpriteNode(color: PixelArtFactory.color(hex: d.colorHex, alpha: CGFloat(d.opacity)), size: sz)
+                n.zRotation = CGFloat(d.angle)
+                node = n
+            }
+            node.position = CGPoint(x: d.x, y: d.y)
+            node.zPosition = 5
+            node.name = "\(d.id)"
+            decalLayer.addChild(node)
+        }
+    }
+
+    private func syncItems(_ items: [EvidenceItem]) {
+        var activeFloorIDs = Set<String>()
+        for item in items {
+            guard case .floor(_, let x, let y) = item.location else { continue }
+            activeFloorIDs.insert(item.id)
+            if let existing = itemNodes[item.id] {
+                existing.position = CGPoint(x: x, y: y)
+                existing.isHidden = false
+            } else {
+                let node = SKSpriteNode(texture: PixelArtFactory.makeItemTexture(colorHex: item.colorHex, kind: item.kind))
+                node.size = CGSize(width: 18, height: 18)
+                node.position = CGPoint(x: x, y: y)
+                node.zPosition = 16
+                let pulse = SKAction.repeatForever(.sequence([
+                    .scale(to: 1.12, duration: 0.55),
+                    .scale(to: 0.96, duration: 0.55)
+                ]))
+                node.run(pulse)
+                itemLayer.addChild(node)
+                itemNodes[item.id] = node
+            }
+        }
+        for (id, node) in itemNodes where !activeFloorIDs.contains(id) {
+            node.isHidden = true
+        }
+    }
+
+    private func syncActors(_ players: [PlayerView], isBlackout: Bool) {
+        var seen = Set<String>()
+        for p in players {
+            seen.insert(p.id)
+            let isVisiblePos = (p.x >= 0 && p.y >= 0)
+            let container: SKNode
+            if let existing = actorNodes[p.id] {
+                container = existing
+            } else {
+                container = SKNode()
+                container.zPosition = 22
+                let sprite = SKSpriteNode()
+                sprite.name = "sprite"
+                sprite.size = CGSize(width: 24, height: 36)
+                container.addChild(sprite)
+
+                let nameLabel = SKLabelNode()
+                nameLabel.name = "label"
+                nameLabel.fontName = "Menlo-Bold"
+                nameLabel.fontSize = 9
+                nameLabel.position = CGPoint(x: 0, y: 24)
+                container.addChild(nameLabel)
+
+                let actLabel = SKLabelNode()
+                actLabel.name = "act"
+                actLabel.fontName = "Menlo-Bold"
+                actLabel.fontSize = 8
+                actLabel.fontColor = PixelArtFactory.color(hex: "#FFAB91")
+                actLabel.position = CGPoint(x: 0, y: 36)
+                actLabel.isHidden = true
+                container.addChild(actLabel)
+
+                let eyeLabel = SKLabelNode(text: "👀")
+                eyeLabel.name = "eyes"
+                eyeLabel.fontSize = 11
+                eyeLabel.position = CGPoint(x: 0, y: 2)
+                eyeLabel.isHidden = true
+                container.addChild(eyeLabel)
+
+                let panicLabel = SKLabelNode(text: "❗💧")
+                panicLabel.name = "panic"
+                panicLabel.fontSize = 13
+                panicLabel.position = CGPoint(x: 0, y: 36)
+                panicLabel.isHidden = true
+                container.addChild(panicLabel)
+
+                actorLayer.addChild(container)
+                actorNodes[p.id] = container
+            }
+
+            guard isVisiblePos else {
+                container.isHidden = true
+                continue
+            }
+            container.isHidden = false
+
+            let targetPos = CGPoint(x: p.x, y: p.y)
+            let movedDist = hypot(targetPos.x - container.position.x, targetPos.y - container.position.y)
+            if container.position == .zero {
+                container.position = targetPos
+            } else {
+                if movedDist > 120 {
+                    container.position = targetPos
+                } else {
+                    container.position = CGPoint(
+                        x: container.position.x + (targetPos.x - container.position.x) * 0.45,
+                        y: container.position.y + (targetPos.y - container.position.y) * 0.45
+                    )
+                }
+            }
+
+            if let role = scenario.meta.roles.first(where: { $0.id == p.roleId }),
+               let sprite = container.childNode(withName: "sprite") as? SKSpriteNode {
+                let stainKey = p.stains.map(\.rawValue).joined(separator: ",")
+                let key = "\(role.id)|\(stainKey)|\(p.isDetective)"
+                let tex: SKTexture
+                if let cached = actorTextureCache[key] {
+                    tex = cached
+                } else {
+                    tex = PixelArtFactory.makeCharacterTexture(role: role, stains: p.stains, isDetective: p.isDetective)
+                    actorTextureCache[key] = tex
+                }
+                sprite.texture = tex
+                sprite.xScale = cos(p.facingAngle) >= 0 ? 1 : -1
+                if p.status == .dead {
+                    sprite.alpha = 0.42
+                    sprite.zRotation = .pi * 0.5
+                } else if p.isHidden {
+                    sprite.alpha = (p.id == localPlayerId) ? 0.35 : 0.05
+                    sprite.zRotation = 0
+                } else {
+                    sprite.alpha = isBlackout && p.id != localPlayerId ? 0.15 : 1.0
+                    if p.isPanicking {
+                        // Frantic tremble when caught mid-task!
+                        sprite.zRotation = CGFloat(sin(CACurrentMediaTime() * 42) * 0.18)
+                    } else if movedDist > 1.5 {
+                        // Tactile walking wobble (heavier if carrying items!)
+                        let amp = p.carriedItemIds.isEmpty ? 0.07 : 0.13
+                        sprite.zRotation = CGFloat(sin(CACurrentMediaTime() * 16) * amp)
+                    } else {
+                        sprite.zRotation = 0
+                    }
+                }
+            }
+
+            if let panic = container.childNode(withName: "panic") as? SKLabelNode {
+                panic.isHidden = !p.isPanicking || p.status != .alive
+                if p.isPanicking {
+                    panic.position = CGPoint(x: CGFloat.random(in: -3...3), y: 36 + CGFloat.random(in: 0...4))
+                }
+            }
+
+            if let label = container.childNode(withName: "label") as? SKLabelNode {
+                let badge = p.isDetective ? "🏅" : (p.status == .jailed ? "⛓" : (p.status == .dead ? "👻" : ""))
+                let mic = speakingPlayerIds.contains(p.id) ? "🔊" : ""
+                let nick = p.displayName.replacingOccurrences(of: "[AI] ", with: "")
+                let roleName = scenario.meta.roles.first(where: { $0.id == p.roleId })?.name
+                let who = roleName.map { "\(nick)·\($0)" } ?? nick
+                label.text = "\(mic)\(badge)\(who)"
+                label.fontColor = speakingPlayerIds.contains(p.id)
+                    ? PixelArtFactory.color(hex: "#69F0AE")
+                    : ((p.id == localPlayerId) ? PixelArtFactory.color(hex: "#FFE082") : .white)
+                label.isHidden = isBlackout && p.id != localPlayerId && !speakingPlayerIds.contains(p.id)
+            }
+
+            if let act = container.childNode(withName: "act") as? SKLabelNode {
+                let phrase = p.visibleAct ?? ""
+                act.text = phrase
+                act.isHidden = phrase.isEmpty || (isBlackout && p.id != localPlayerId)
+            }
+
+            if let eyes = container.childNode(withName: "eyes") as? SKLabelNode {
+                eyes.isHidden = !(isBlackout && p.status == .alive && p.id != localPlayerId) && !(p.isHidden && p.id == localPlayerId)
+            }
+
+            if p.id == localPlayerId {
+                worldCamera.position = container.position
+            }
+        }
+        for (id, node) in actorNodes where !seen.contains(id) {
+            node.removeFromParent()
+            actorNodes.removeValue(forKey: id)
+        }
+    }
+
+    private func syncSilhouettes(_ blips: [SilhouetteBlip], isFlash: Bool) {
+        silhouetteLayer.removeAllChildren()
+        guard isFlash else { return }
+        for b in blips {
+            let body = SKSpriteNode(color: PixelArtFactory.color(hex: "#0A1526"), size: CGSize(width: 22, height: 34))
+            body.position = CGPoint(x: b.x, y: b.y)
+            body.zPosition = 62
+            silhouetteLayer.addChild(body)
+            if b.carryingItem {
+                let prop = SKSpriteNode(color: PixelArtFactory.color(hex: "#FF3B30"), size: CGSize(width: 10, height: 14))
+                prop.position = CGPoint(x: b.facingRight ? 12 : -12, y: 0)
+                body.addChild(prop)
+            }
+        }
+    }
+
+    private func updateFog(snapshot: GameSnapshot) {
+        let shouldShowFog = (snapshot.phase == .freeRoam)
+        if !shouldShowFog {
+            fogShapeNode.isHidden = true
+            lightningOverlay.alpha = 0
+            return
+        }
+        guard let me = snapshot.players.first(where: { $0.id == localPlayerId }), me.status == .alive else {
+            fogShapeNode.isHidden = true
+            lightningOverlay.alpha = 0
+            return
+        }
+        fogShapeNode.isHidden = false
+        let radius = snapshot.isBlackout ? (snapshot.isLightningFlash ? 1800.0 : 138.0) : 310.0
+        let poly = VisibilitySystem.computeVisibilityPolygon(origin: Point2D(x: me.x, y: me.y), radius: radius, walls: walls, rayCount: 72)
+
+        let path = CGMutablePath()
+        let big = CGRect(x: -400, y: -400, width: scenario.map.worldWidth + 800, height: scenario.map.worldHeight + 800)
+        // Outer rect CCW
+        path.move(to: CGPoint(x: big.minX, y: big.minY))
+        path.addLine(to: CGPoint(x: big.maxX, y: big.minY))
+        path.addLine(to: CGPoint(x: big.maxX, y: big.maxY))
+        path.addLine(to: CGPoint(x: big.minX, y: big.maxY))
+        path.closeSubpath()
+        // Inner visibility hole CW (nonzero winding rule cuts out cleanly in SKShapeNode)
+        let reversedPoly = Array(poly.reversed())
+        if let first = reversedPoly.first {
+            path.move(to: CGPoint(x: first.x, y: first.y))
+            for pt in reversedPoly.dropFirst() {
+                path.addLine(to: CGPoint(x: pt.x, y: pt.y))
+            }
+            path.closeSubpath()
+        }
+        fogShapeNode.path = path
+        fogShapeNode.fillColor = NSColor(
+            calibratedRed: 0.02, green: 0.03, blue: 0.05,
+            alpha: snapshot.isBlackout ? 0.94 : 0.72
+        )
+
+        lightningOverlay.alpha = snapshot.isLightningFlash ? 0.55 : 0.0
+    }
+
+    // MARK: - Keyboard Handling (Local Event Monitor + ↑↓←→ / WASD — immune to SwiftUI focus loss!)
+
+    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35]
+
+    private func spawnTaskSparks(at point: CGPoint) {
+        for _ in 0..<5 {
+            let spark = SKSpriteNode(color: PixelArtFactory.color(hex: "#FFD54F"), size: CGSize(width: 4, height: 4))
+            spark.position = point
+            spark.zPosition = 78
+            guidanceLayer.addChild(spark)
+            let dx = CGFloat.random(in: -22...22)
+            let dy = CGFloat.random(in: 8...28)
+            spark.run(.sequence([
+                .group([.moveBy(x: dx, y: dy, duration: 0.25), .fadeOut(withDuration: 0.25)]),
+                .removeFromParent()
+            ]))
+        }
+    }
+
+    private func keyLabel(_ code: UInt16) -> String {
+        switch code {
+        case 126: return "↑"
+        case 125: return "↓"
+        case 123: return "←"
+        case 124: return "→"
+        case 13: return "W"
+        case 1: return "S"
+        case 0: return "A"
+        case 2: return "D"
+        case 3: return "F"
+        case 14: return "E"
+        case 49: return "Space"
+        case 37: return "L"
+        case 12: return "Q"
+        case 5: return "G"
+        case 40: return "K"
+        case 15: return "R"
+        case 46: return "M"
+        case 53: return "Esc"
+        default: return "\(code)"
+        }
+    }
+
+    @discardableResult
+    private func handleKeyDownEvent(_ event: NSEvent) -> Bool {
+        let code = event.keyCode
+        guard Self.gameKeyCodes.contains(code) else { return false }
+        let wasDown = pressedKeys.contains(code)
+        pressedKeys.insert(code)
+
+        if !wasDown && !event.isARepeat {
+            let phaseText = latestSnapshot?.phase.rawValue ?? "nil"
+            GameLogger.shared.debug("INPUT", "keyDown code=\(code)(\(keyLabel(code))) phase=\(phaseText)")
+        }
+
+        // Immediate single step when first pressing a movement key for snappy feel
+        if !wasDown && (code == 123 || code == 124 || code == 125 || code == 126 || code == 0 || code == 1 || code == 2 || code == 13) {
+            emitMovementIfNeeded(currentTime: CACurrentMediaTime(), forceImmediate: true)
+            return true
+        }
+
+        guard !event.isARepeat else { return true }
+        switch code {
+        case 3, 14: // F or E: primary context / start or resume secret task
+            onPrimaryAction?()
+        case 49: // Space: hide / exit container
+            onHideToggle?()
+        case 37: // L: lock / unlock nearby door
+            onLockDoor?()
+        case 12: // Q: wipe own blood/soot stains
+            onWipeSelf?()
+        case 5: // G: plant item on nearby player
+            onPlantPocket?()
+        case 40: // K: kill nearby player (killer only)
+            onKillNearest?()
+        case 15: // R: ring roundtable bell
+            onRingBell?()
+        case 46: // M: toggle voice chat microphone
+            onToggleMic?()
+        case 8: // C: snap Polaroid photo!
+            onSnapPhoto?()
+        case 18: // 1: instant confront demand with Polaroid
+            onConfrontDemand?()
+        case 19: // 2: tear Polaroid & forgive
+            onConfrontForgive?()
+        case 20, 35: // 3 / P: propose plastic alliance pact
+            onProposePact?()
+        case 53: // Esc: cancel channeling task (save progress)
+            onCancelTask?()
+        default:
+            break
+        }
+        return true
+    }
+
+    @discardableResult
+    private func handleKeyUpEvent(_ event: NSEvent) -> Bool {
+        let code = event.keyCode
+        guard Self.gameKeyCodes.contains(code) else { return false }
+        pressedKeys.remove(code)
+        return true
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        if !handleKeyDownEvent(event) {
+            super.keyDown(with: event)
+        }
+    }
+
+    public override func keyUp(with event: NSEvent) {
+        if !handleKeyUpEvent(event) {
+            super.keyUp(with: event)
+        }
+    }
+
+    private func emitMovementIfNeeded(currentTime: TimeInterval, forceImmediate: Bool = false) {
+        guard latestSnapshot?.phase == .freeRoam else {
+            if !pressedKeys.isEmpty && forceImmediate {
+                GameLogger.shared.warn("INPUT", "忽略移动输入：当前阶段为 \(latestSnapshot?.phase.rawValue ?? "nil")")
+            }
+            return
+        }
+        var dx = 0.0
+        var dy = 0.0
+        if pressedKeys.contains(126) || pressedKeys.contains(13) { dy += 1 } // Up / W
+        if pressedKeys.contains(125) || pressedKeys.contains(1)  { dy -= 1 } // Down / S
+        if pressedKeys.contains(123) || pressedKeys.contains(0)  { dx -= 1 } // Left / A
+        if pressedKeys.contains(124) || pressedKeys.contains(2)  { dx += 1 } // Right / D
+
+        guard dx != 0 || dy != 0 else { return }
+        if forceImmediate || (currentTime - moveTimer >= 0.05) {
+            moveTimer = currentTime
+            if currentTime - lastMoveLogTime >= 0.45 {
+                lastMoveLogTime = currentTime
+                let me = latestSnapshot?.players.first(where: { $0.id == localPlayerId })
+                GameLogger.shared.debug("MOVE", "发送移动 dx=\(dx) dy=\(dy) 当前位置=(\(Int(me?.x ?? -1)),\(Int(me?.y ?? -1))) 房间=\(me?.roomId ?? "?")")
+            }
+            onMoveInput?(dx, dy)
+            SoundManager.shared.playFootstep()
+        }
+    }
+
+    public override func update(_ currentTime: TimeInterval) {
+        updateRain()
+        emitMovementIfNeeded(currentTime: CACurrentMediaTime(), forceImmediate: false)
+    }
+}

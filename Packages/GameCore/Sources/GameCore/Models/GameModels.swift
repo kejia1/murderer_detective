@@ -1,0 +1,562 @@
+import Foundation
+
+public enum ItemLocation: Codable, Sendable, Equatable {
+    case floor(roomId: String, x: Double, y: Double)
+    case container(containerId: String)
+    case player(playerId: String)
+    case destroyed
+}
+
+public struct EvidenceItem: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public var name: String
+    public var description: String
+    public var kind: String
+    public var location: ItemLocation
+    public var tags: Set<String>
+    public var trueOwnerId: String?
+    public var lastTouchedBy: String?
+    public var colorHex: String
+    public var isEvidenceRevealed: Bool
+
+    public init(
+        id: String,
+        name: String,
+        description: String,
+        kind: String,
+        location: ItemLocation,
+        tags: Set<String>,
+        trueOwnerId: String?,
+        lastTouchedBy: String? = nil,
+        colorHex: String,
+        isEvidenceRevealed: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.kind = kind
+        self.location = location
+        self.tags = tags
+        self.trueOwnerId = trueOwnerId
+        self.lastTouchedBy = lastTouchedBy
+        self.colorHex = colorHex
+        self.isEvidenceRevealed = isEvidenceRevealed
+    }
+}
+
+public struct DecalRecord: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int
+    public var x: Double
+    public var y: Double
+    public var angle: Double
+    public var colorHex: String
+    public var shoeType: ShoeType
+    public var kind: String // "bloodPool", "footprint", "powder", "wine", "fakeBlood"
+    public var opacity: Double
+    public var createdAt: Double
+
+    public init(
+        id: Int,
+        x: Double,
+        y: Double,
+        angle: Double = 0,
+        colorHex: String,
+        shoeType: ShoeType,
+        kind: String,
+        opacity: Double = 1.0,
+        createdAt: Double = 0
+    ) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.angle = angle
+        self.colorHex = colorHex
+        self.shoeType = shoeType
+        self.kind = kind
+        self.opacity = opacity
+        self.createdAt = createdAt
+    }
+}
+
+public enum MatchPhase: String, Codable, Sendable, Equatable {
+    case lobby
+    case introElectDetective
+    case freeRoam
+    case roundtable
+    case replaySummary
+}
+
+public enum PlayerStatus: String, Codable, Sendable, Equatable {
+    case alive
+    case jailed
+    case dead
+}
+
+public struct PlayerStats: Codable, Sendable, Equatable {
+    public var actionsCount: Int = 0
+    public var plantsCount: Int = 0
+    public var wipesCount: Int = 0
+    public var hauntsCount: Int = 0
+    public var searchesFailed: Int = 0
+    public var searchesSucceeded: Int = 0
+    public var blackmailsSent: Int = 0
+    public var wasDetective: Bool = false
+    public var wasWronglyJailed: Bool = false
+    public var objectiveCompleted: Bool = false
+    public var killsCount: Int = 0
+    public var killedRealKiller: Bool = false
+    public var betrayedAlly: Bool = false
+    public var keptPact: Bool = false
+    public var rippedButtonsCount: Int = 0
+
+    public init() {}
+}
+
+public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public var displayName: String
+    public var isBot: Bool
+    public var isHost: Bool
+    public var isConnected: Bool
+    public var roleId: String
+    public var isKiller: Bool
+    public var isDetective: Bool
+    public var status: PlayerStatus
+    public var x: Double
+    public var y: Double
+    public var facingAngle: Double
+    public var roomId: String
+    public var shoeType: ShoeType
+    public var stains: Set<VisualStain>
+    public var hidingInContainerId: String?
+    public var footprintCharge: Int
+    public var footprintColorHex: String
+    public var lastFootprintPos: Point2D
+    public var assignedObjective: SecretObjectiveDef?
+    public var objectiveCompleted: Bool
+    public var lastGhostHauntTime: Double
+    public var lastKillTime: Double
+    public var stats: PlayerStats
+    public var score: Int
+
+    public init(
+        id: String,
+        displayName: String,
+        isBot: Bool,
+        isHost: Bool,
+        roleId: String,
+        x: Double,
+        y: Double,
+        roomId: String,
+        shoeType: ShoeType,
+        stains: Set<VisualStain>
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.isBot = isBot
+        self.isHost = isHost
+        self.isConnected = true
+        self.roleId = roleId
+        self.isKiller = false
+        self.isDetective = false
+        self.status = .alive
+        self.x = x
+        self.y = y
+        self.facingAngle = 0
+        self.roomId = roomId
+        self.shoeType = shoeType
+        self.stains = stains
+        self.hidingInContainerId = nil
+        self.footprintCharge = 0
+        self.footprintColorHex = "#9E1B1B"
+        self.lastFootprintPos = Point2D(x: x, y: y)
+        self.objectiveCompleted = false
+        self.lastGhostHauntTime = -999
+        self.lastKillTime = -999
+        self.stats = PlayerStats()
+        self.score = 0
+    }
+}
+
+public struct DoorState: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public var isLocked: Bool
+    public var lockExpiresAt: Double?
+}
+
+public struct PresentedEvidence: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let presenterId: String
+    public let targetPlayerId: String?
+    public let itemId: String
+    public let itemName: String
+    public let tags: [String]
+    public let slogan: String
+    public let relationText: String
+    public let linkedPlayerIds: [String]
+    public let timestamp: Double
+    public var wasObjected: Bool
+
+    public init(
+        id: String,
+        presenterId: String,
+        targetPlayerId: String?,
+        itemId: String,
+        itemName: String,
+        tags: [String],
+        slogan: String,
+        relationText: String,
+        linkedPlayerIds: [String],
+        timestamp: Double,
+        wasObjected: Bool = false
+    ) {
+        self.id = id
+        self.presenterId = presenterId
+        self.targetPlayerId = targetPlayerId
+        self.itemId = itemId
+        self.itemName = itemName
+        self.tags = tags
+        self.slogan = slogan
+        self.relationText = relationText
+        self.linkedPlayerIds = linkedPlayerIds
+        self.timestamp = timestamp
+        self.wasObjected = wasObjected
+    }
+}
+
+public struct BlackmailNote: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let fromPlayerId: String
+    public let toPlayerId: String
+    public let message: String
+    public let timestamp: Double
+}
+
+/// Physical caught-red-handed leverage card issued when witnessing someone execute a secret task.
+public struct LeverageCard: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let holderId: String
+    public let targetPlayerId: String
+    public let targetPlayerName: String
+    public let targetRoleId: String
+    public let targetStains: [VisualStain]
+    public let objectiveId: String
+    public let roomName: String
+    public let taskTitle: String
+    public let looksSuspiciousBecause: String
+    public let clockTimeText: String
+    public var isTorn: Bool
+    public var isPresented: Bool
+    public let createdAt: Double
+
+    public init(
+        id: String,
+        holderId: String,
+        targetPlayerId: String,
+        targetPlayerName: String,
+        targetRoleId: String = "",
+        targetStains: [VisualStain] = [],
+        objectiveId: String,
+        roomName: String,
+        taskTitle: String,
+        looksSuspiciousBecause: String,
+        clockTimeText: String,
+        isTorn: Bool = false,
+        isPresented: Bool = false,
+        createdAt: Double
+    ) {
+        self.id = id
+        self.holderId = holderId
+        self.targetPlayerId = targetPlayerId
+        self.targetPlayerName = targetPlayerName
+        self.targetRoleId = targetRoleId
+        self.targetStains = targetStains
+        self.objectiveId = objectiveId
+        self.roomName = roomName
+        self.taskTitle = taskTitle
+        self.looksSuspiciousBecause = looksSuspiciousBecause
+        self.clockTimeText = clockTimeText
+        self.isTorn = isTorn
+        self.isPresented = isPresented
+        self.createdAt = createdAt
+    }
+}
+
+public struct BlackmailOffer: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let cardId: String
+    public let fromPlayerId: String
+    public let fromPlayerName: String
+    public let toPlayerId: String
+    public let toPlayerName: String
+    public let cardSummary: String
+    public let demandText: String
+    public let demandItemTransfer: Bool
+    public var status: String // "pending", "accepted", "rejected"
+    public let createdAt: Double
+}
+
+/// Secret "plastic alliance" pact between two players: mutual protection or dramatic courtroom betrayal!
+public struct SecretPact: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let proposerId: String
+    public let proposerName: String
+    public let targetId: String
+    public let targetName: String
+    public var status: String // "pending", "active", "betrayed", "honored", "rejected"
+    public var betrayedById: String?
+    public let createdAt: Double
+
+    public init(
+        id: String,
+        proposerId: String,
+        proposerName: String,
+        targetId: String,
+        targetName: String,
+        status: String = "pending",
+        betrayedById: String? = nil,
+        createdAt: Double
+    ) {
+        self.id = id
+        self.proposerId = proposerId
+        self.proposerName = proposerName
+        self.targetId = targetId
+        self.targetName = targetName
+        self.status = status
+        self.betrayedById = betrayedById
+        self.createdAt = createdAt
+    }
+}
+
+/// 2.5-second dying counterplay window allowing a victim to rip a colored button clue off their attacker!
+public struct LastBreathState: Codable, Sendable, Equatable {
+    public let victimId: String
+    public let attackerId: String
+    public let expiresAt: Double
+    public var triggered: Bool
+}
+
+public struct RoundtableState: Codable, Sendable, Equatable {
+    public var callerId: String
+    public var isFinalVote: Bool
+    public var presented: [PresentedEvidence]
+    public var votes: [String: String] // voterId -> targetId or "skip"
+    public var suspicionScores: [String: Int] // playerId -> 0...100+
+    public var objectedByPlayers: Set<String> // oral rebuttal once per round
+    public var lastObjectionBanner: String?
+    public var lastObjectionSeq: Int
+    public var detectiveSearchUsed: Bool
+    public var impeachVotes: Set<String>
+    public var searchBannerText: String?
+    public var phaseEndsAt: Double
+
+    public init(callerId: String, isFinalVote: Bool, phaseEndsAt: Double) {
+        self.callerId = callerId
+        self.isFinalVote = isFinalVote
+        self.presented = []
+        self.votes = [:]
+        self.suspicionScores = [:]
+        self.objectedByPlayers = []
+        self.lastObjectionBanner = nil
+        self.lastObjectionSeq = 0
+        self.detectiveSearchUsed = false
+        self.impeachVotes = []
+        self.searchBannerText = nil
+        self.phaseEndsAt = phaseEndsAt
+    }
+}
+
+public struct SilhouetteBlip: Codable, Sendable, Equatable {
+    public let x: Double
+    public let y: Double
+    public let carryingItem: Bool
+    public let facingRight: Bool
+}
+
+public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let displayName: String
+    public let roleId: String
+    public let isBot: Bool
+    public let isHost: Bool
+    public let isDetective: Bool
+    public let isKillerRevealed: Bool // only visible to self (if killer) or in replaySummary
+    public let status: PlayerStatus
+    public let x: Double
+    public let y: Double
+    public let facingAngle: Double
+    public let roomId: String
+    public let shoeType: ShoeType
+    public let stains: [VisualStain]
+    public let isHidden: Bool
+    public let isPanicking: Bool // visibly shaking with '!' & sweat when caught mid-task!
+    public let hidingInContainerId: String?
+    public let score: Int
+    public let assignedObjective: SecretObjectiveDef? // only sent to self (or replaySummary)
+    public let objectiveCompleted: Bool
+    /// What a witness can see while this person is in the middle of their errand. Nil off-screen and for yourself.
+    public let visibleAct: String?
+    public let carriedItemIds: [String]
+}
+
+public struct ObjectiveRevealEntry: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let playerName: String
+    public let taskTitle: String
+    public let looksSuspiciousBecause: String
+    public let completed: Bool
+}
+
+/// Dawn police dual-track reckoning verdict for a single player (murder case + secret dirty crimes).
+public struct PoliceChargeRecord: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let playerId: String
+    public let playerName: String
+    public let roleName: String
+    public let isKiller: Bool
+    public let arrested: Bool
+    public let verdictTitle: String   // e.g. "顺带铐走！", "清白脱身！", "凶杀主犯！", "完美脱身！"
+    public let charges: [String]      // specific incriminating reasons caught by police
+}
+
+public struct TitleAward: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let playerId: String
+    public let playerName: String
+    public let roleName: String
+    public let title: String
+    public let description: String
+}
+
+public struct ReplayFrame: Codable, Sendable, Equatable {
+    public struct ActorPos: Codable, Sendable, Equatable {
+        public let playerId: String
+        public let x: Double
+        public let y: Double
+        public let status: PlayerStatus
+        public let roomId: String
+    }
+
+    public let t: Double
+    public let actors: [ActorPos]
+    public let isBlackout: Bool
+    public let isLightning: Bool
+}
+
+public struct ReplayHighlight: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int
+    public let t: Double
+    public let kind: String
+    public let text: String
+    public let x: Double
+    public let y: Double
+}
+
+public struct ReplayLog: Codable, Sendable, Equatable {
+    public let scenarioId: String
+    public let scenarioTitle: String
+    public let durationSec: Double
+    public let ending: EndingDef
+    public let killerPlayerIds: [String]
+    public let titles: [TitleAward]
+    public let revealedObjectives: [ObjectiveRevealEntry]
+    public let policeCharges: [PoliceChargeRecord]
+    public let frames: [ReplayFrame]
+    public let highlights: [ReplayHighlight]
+}
+
+public struct ObjectiveGuidance: Codable, Sendable, Equatable {
+    public let objectiveId: String
+    public let title: String
+    public let targetRoomId: String
+    public let targetRoomName: String
+    public let targetLabel: String
+    public let targetX: Double
+    public let targetY: Double
+    public let actionHint: String // e.g. "按 [F] 擦除痕迹"
+}
+
+public struct ActiveTaskProgress: Codable, Sendable, Equatable {
+    public let objectiveId: String
+    public let title: String
+    public let progress: Double // 0.0 ... 1.0
+    public let isActivelyChanneling: Bool
+    public let isPausedByWitness: Bool
+    public let witnessCount: Int
+    public let targetX: Double
+    public let targetY: Double
+}
+
+public struct GameSnapshot: Codable, Sendable, Equatable {
+    public let seq: Int
+    public let scenarioId: String
+    public let phase: MatchPhase
+    public let matchTime: Double
+    public let displayedClockTime: Double // affected by clock tampering
+    public let remainingPhaseTime: Double
+    public let clockOffsetSec: Double
+    public let isBlackout: Bool
+    public let isLightningFlash: Bool
+    public let activeAnnouncement: String?
+    public let recipientPlayerId: String
+    public let players: [PlayerView]
+    public let items: [EvidenceItem]
+    public let doors: [DoorState]
+    public let decals: [DecalRecord]
+    public let silhouettes: [SilhouetteBlip]
+    public let roundtable: RoundtableState?
+    public let privateMessages: [BlackmailNote]
+    public let leverageCards: [LeverageCard]
+    public let blackmailOffers: [BlackmailOffer]
+    public let secretPacts: [SecretPact]
+    public let lastBreath: LastBreathState?
+    public let detectiveVotes: [String: String]
+    public let killerSecretTip: String?
+    public let taskGuidance: ObjectiveGuidance?
+    public let activeTaskProgress: ActiveTaskProgress?
+    public let replay: ReplayLog?
+    public let feedMessages: [String]
+}
+
+public enum GameCommand: Codable, Sendable, Equatable {
+    case join(displayName: String)
+    case startMatch(fillWithBots: Bool)
+    case voteDetective(targetPlayerId: String)
+    case move(dx: Double, dy: Double)
+    case setPosition(x: Double, y: Double, facingAngle: Double)
+    case toggleDoor(doorId: String, lock: Bool)
+    case pickupItem(itemId: String)
+    case dropItem(itemId: String)
+    case stashItem(itemId: String, containerId: String)
+    case takeItemFromContainer(itemId: String, containerId: String)
+    case plantItemOnPlayer(itemId: String, targetPlayerId: String)
+    case burnItem(itemId: String, fixtureId: String)
+    case deliverItem(itemId: String, fixtureId: String)
+    case wipeDecal(decalId: Int)
+    case wipeSelfBlood
+    case toggleHide(containerId: String)
+    case swapShoes(fixtureId: String)
+    case tamperClock(fixtureId: String)
+    case togglePower(fixtureId: String)
+    case useFakeBlood(itemId: String)
+    case startOrResumeTask
+    case cancelTask
+    case snapPhoto(targetPlayerId: String?)
+    case killPlayer(targetPlayerId: String)
+    case ringBell
+    case sendBlackmail(targetPlayerId: String, message: String)
+    case demandWithLeverage(cardId: String, demandText: String, demandItemTransfer: Bool)
+    case respondBlackmailOffer(offerId: String, accept: Bool)
+    case tearLeverageCard(cardId: String)
+    case presentLeverageCard(cardId: String, slogan: String)
+    case proposePact(targetPlayerId: String)
+    case respondPact(pactId: String, accept: Bool)
+    case struggleLastBreath
+    case presentEvidence(itemId: String, targetPlayerId: String?, slogan: String)
+    case objectEvidence(presentedId: String, counterItemId: String?, slogan: String)
+    case detectiveSearch(targetPlayerId: String)
+    case voteImpeachDetective
+    case castVote(targetPlayerId: String) // or "skip"
+    case ghostHaunt(fixtureId: String)
+    case returnToLobby
+}

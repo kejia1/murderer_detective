@@ -1,0 +1,44 @@
+{
+  "events": [
+    {
+      "id": "thunderstorm_blackout",
+      "name": "雷暴停电",
+      "type": "blackout_lightning",
+      "triggerWindowStartSec": 55,
+      "triggerWindowEndSec": 120,
+      "durationSec": 22,
+      "headline": "电闪雷鸣！山庄总电闸被劈断，全屋陷入黑暗！",
+      "payload": { "lightningIntervals": "3,7,12,17" }
+    },
+    {
+      "id": "cellar_door_jam",
+      "name": "门锁故障",
+      "type": "random_lock",
+      "triggerWindowStartSec": 150,
+      "triggerWindowEndSec": 220,
+      "durationSec": 18,
+      "headline": "咔嗒！老旧的门锁突然卡死，有人被反锁在房间里了！",
+      "payload": { "candidateDoors": "door_study,door_kitchen_cellar,door_elena" }
+    },
+    {
+      "id": "forensic_telegram",
+      "name": "迟到电报",
+      "type": "late_telegram",
+      "triggerWindowStartSec": 240,
+      "triggerWindowEndSec": 310,
+      "durationSec": 12,
+      "headline": "门缝塞进一份紧急电报：法医初步毒检发现死者夜宵热牛奶含有泻药成分，但致命伤仍在胸口刀伤！",
+      "payload": { "revealTag": "powder" }
+    },
+    {
+      "id": "second_blackout",
+      "name": "二度跳闸",
+      "type": "blackout_lightning",
+      "triggerWindowStartSec": 330,
+      "triggerWindowEndSec": 400,
+      "durationSec": 20,
+      "headline": "暴雨再次摧毁备用线路，走廊响起一阵急促脚步声！",
+      "payload": { "lightningIntervals": "2,6,11,16" }
+    }
+  ]
+}

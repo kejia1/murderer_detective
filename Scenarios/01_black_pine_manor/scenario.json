@@ -1,0 +1,414 @@
+{
+  "id": "01_black_pine_manor",
+  "title": "雨夜的黑松林山庄",
+  "subtitle": "1928年深秋 · 断桥孤馆 · 6名各怀鬼胎的宾客",
+  "minPlayers": 2,
+  "maxPlayers": 6,
+  "idealPlayers": 6,
+  "introDurationSec": 35,
+  "matchDurationSec": 480,
+  "roundtableDurationSec": 75,
+  "killerCount": 1,
+  "victim": {
+    "id": "victor_hall",
+    "name": "维克多·霍尔",
+    "title": "古董商兼放贷人",
+    "roomId": "study",
+    "x": 264,
+    "y": 780,
+    "causeSummary": "仰面倒在书房波斯地毯血泊中，胸口插着一把定制银柄拆信刀。"
+  },
+  "roles": [
+    {
+      "id": "baron_arthur",
+      "name": "亚瑟",
+      "title": "落魄男爵",
+      "colorHex": "#6B86C4",
+      "accentHex": "#D7B96B",
+      "shoeType": "boot",
+      "spawnRoomId": "baron_room",
+      "spawnX": 660,
+      "spawnY": 760,
+      "motive": "祖宅地契被维克多低价抵押，今晚哀求归还反遭当众羞辱。",
+      "secretObjective": {
+        "id": "obj_baron_forge",
+        "title": "潜入书房篡改遗嘱",
+        "description": "将假红漆印章带到书房壁炉旁完成盖印，或隐藏印章避免搜身暴露。",
+        "kind": "deliverItemToFixture",
+        "targetItemId": "forged_seal",
+        "targetFixtureId": "study_desk_fixture",
+        "rewardPoints": 40,
+        "looksSuspiciousBecause": "对着遗嘱台偷偷盖印"
+      },
+      "conflictWith": ["widow_elena"],
+      "startingItemIds": ["forged_seal"],
+      "startingStains": []
+    },
+    {
+      "id": "widow_elena",
+      "name": "艾琳娜",
+      "title": "豪门遗孀",
+      "colorHex": "#B84C65",
+      "accentHex": "#E8CFD8",
+      "shoeType": "heel",
+      "spawnRoomId": "elena_room",
+      "spawnX": 996,
+      "spawnY": 760,
+      "motive": "维克多早已打算将她扫地出门，一分遗产也不留给她。",
+      "secretObjective": {
+        "id": "obj_elena_diamond",
+        "title": "偷走蓝钻项链与情书",
+        "description": "撬开书房保险柜取走“午夜之泪”蓝钻，并藏进自己的衣柜。",
+        "kind": "stashItemInContainer",
+        "targetItemId": "blue_diamond",
+        "targetContainerId": "elena_wardrobe",
+        "rewardPoints": 45,
+        "looksSuspiciousBecause": "把项链往衣柜里塞"
+      },
+      "conflictWith": ["baron_arthur", "butler_sebastian"],
+      "startingItemIds": ["velvet_handkerchief"],
+      "startingStains": []
+    },
+    {
+      "id": "doctor_morrison",
+      "name": "莫里森",
+      "title": "私人医生",
+      "colorHex": "#4C9078",
+      "accentHex": "#C8E0D4",
+      "shoeType": "boot",
+      "spawnRoomId": "doctor_room",
+      "spawnX": 1332,
+      "spawnY": 760,
+      "motive": "三年前的致命医疗事故记录被维克多拿捏，常年遭威胁勒索。",
+      "secretObjective": {
+        "id": "obj_doctor_burn",
+        "title": "烧毁医疗事故病历",
+        "description": "拿到书房桌面上的泛黄病历，丢进任意壁炉彻底烧毁。",
+        "kind": "burnItem",
+        "targetItemId": "medical_record",
+        "targetFixtureId": "study_fireplace",
+        "rewardPoints": 45,
+        "looksSuspiciousBecause": "把病历往壁炉里塞"
+      },
+      "conflictWith": ["maid_clara", "butler_sebastian"],
+      "startingItemIds": ["rubber_gloves"],
+      "startingStains": []
+    },
+    {
+      "id": "butler_sebastian",
+      "name": "塞巴斯蒂安",
+      "title": "老管家",
+      "colorHex": "#7F6C56",
+      "accentHex": "#E3D5BA",
+      "shoeType": "slipper",
+      "spawnRoomId": "wine_cellar",
+      "spawnX": 1272,
+      "spawnY": 240,
+      "motive": "侍奉三十年却被克扣薪水，明天一早就要被赶出山庄。",
+      "secretObjective": {
+        "id": "obj_butler_frame",
+        "title": "甩锅偷喝名酒黑锅",
+        "description": "拿起酒窖的空红酒瓶，偷偷塞进医生房间的皮箱或任意宾客口袋。",
+        "kind": "plantItemElsewhere",
+        "targetItemId": "empty_wine_bottle",
+        "targetContainerId": "doctor_bag",
+        "rewardPoints": 40,
+        "looksSuspiciousBecause": "往皮箱里塞空酒瓶"
+      },
+      "conflictWith": ["doctor_morrison", "widow_elena"],
+      "startingItemIds": ["empty_wine_bottle"],
+      "startingStains": ["wineSplash"]
+    },
+    {
+      "id": "nephew_lucas",
+      "name": "卢卡斯",
+      "title": "纨绔侄子",
+      "colorHex": "#C88B44",
+      "accentHex": "#F5DEB3",
+      "shoeType": "boot",
+      "spawnRoomId": "living_room",
+      "spawnX": 336,
+      "spawnY": 228,
+      "motive": "欠下巨额赌债被撕碎借条，晚餐前偷偷在夜宵热牛奶里下了强效泻药。",
+      "secretObjective": {
+        "id": "obj_lucas_hide_vial",
+        "title": "销毁泻药空药瓶",
+        "description": "捡起走廊地毯上的泻药空瓶，塞进厨房灶炉烧毁或嫁祸他人。",
+        "kind": "burnItem",
+        "targetItemId": "laxative_vial",
+        "targetFixtureId": "kitchen_stove",
+        "rewardPoints": 40,
+        "looksSuspiciousBecause": "把药瓶塞进灶火"
+      },
+      "conflictWith": ["maid_clara"],
+      "startingItemIds": ["fake_blood_pack"],
+      "startingStains": ["whitePowder"]
+    },
+    {
+      "id": "maid_clara",
+      "name": "克拉拉",
+      "title": "沉默女仆",
+      "colorHex": "#6E7B8B",
+      "accentHex": "#DCE6F2",
+      "shoeType": "slipper",
+      "spawnRoomId": "kitchen",
+      "spawnX": 840,
+      "spawnY": 240,
+      "motive": "正是三年前莫里森医疗事故受害者家属，改名换姓潜入山庄复仇。",
+      "secretObjective": {
+        "id": "obj_clara_letter",
+        "title": "藏匿匿名控告信",
+        "description": "把写满真相的匿名信放进客厅圆桌旁抽屉，让警察天亮时看到真相。",
+        "kind": "stashItemInContainer",
+        "targetItemId": "anonymous_letter",
+        "targetContainerId": "living_drawer",
+        "rewardPoints": 45,
+        "looksSuspiciousBecause": "把一封信塞进抽屉"
+      },
+      "conflictWith": ["doctor_morrison", "nephew_lucas"],
+      "startingItemIds": ["anonymous_letter", "kitchen_scissors"],
+      "startingStains": []
+    }
+  ],
+  "items": [
+    {
+      "id": "silver_letter_opener",
+      "name": "银柄拆信刀",
+      "description": "书房命案凶器，刀身仍滴着暗红血迹。",
+      "kind": "weapon",
+      "initialLocation": { "type": "floor", "roomId": "study", "x": 312, "y": 756 },
+      "tags": ["bloody", "murderWeapon"],
+      "trueOwnerId": null,
+      "colorHex": "#E6EEF8"
+    },
+    {
+      "id": "blue_diamond",
+      "name": "午夜之泪蓝钻",
+      "description": "价值连城的蓝钻项链，夹层里似乎藏着一封情书。",
+      "kind": "valuables",
+      "initialLocation": { "type": "container", "containerId": "study_safe" },
+      "tags": ["stolenCandidate", "secret"],
+      "trueOwnerId": "widow_elena",
+      "colorHex": "#4FC3F7"
+    },
+    {
+      "id": "medical_record",
+      "name": "泛黄事故病历",
+      "description": "记录着三年前致命医疗事故的绝密档案。",
+      "kind": "document",
+      "initialLocation": { "type": "container", "containerId": "study_desk" },
+      "tags": ["incriminating", "flammable"],
+      "trueOwnerId": "doctor_morrison",
+      "colorHex": "#E5C98B"
+    },
+    {
+      "id": "forged_seal",
+      "name": "伪造红漆印章",
+      "description": "雕刻精细的假霍尔家印章，一旦被搜出百口莫辩。",
+      "kind": "contraband",
+      "initialLocation": { "type": "playerRole", "roleId": "baron_arthur" },
+      "tags": ["incriminating", "forgery"],
+      "trueOwnerId": "baron_arthur",
+      "colorHex": "#D94B43"
+    },
+    {
+      "id": "empty_wine_bottle",
+      "name": "天价年份空酒瓶",
+      "description": "标签被撕掉一半，瓶口残留醇厚红酒渍。",
+      "kind": "contraband",
+      "initialLocation": { "type": "playerRole", "roleId": "butler_sebastian" },
+      "tags": ["wineStain", "incriminating"],
+      "trueOwnerId": "butler_sebastian",
+      "colorHex": "#9B2C3B"
+    },
+    {
+      "id": "laxative_vial",
+      "name": "沾粉空药瓶",
+      "description": "散落在走廊地毯上的药瓶，瓶壁沾着白色粉末。",
+      "kind": "contraband",
+      "initialLocation": { "type": "floor", "roomId": "upper_corridor", "x": 816, "y": 516 },
+      "tags": ["powder", "flammable", "incriminating"],
+      "trueOwnerId": "nephew_lucas",
+      "colorHex": "#E8F5E9"
+    },
+    {
+      "id": "anonymous_letter",
+      "name": "匿名控告信",
+      "description": "密密麻麻写满三年前医疗事故真相的信纸。",
+      "kind": "document",
+      "initialLocation": { "type": "playerRole", "roleId": "maid_clara" },
+      "tags": ["flammable", "secret"],
+      "trueOwnerId": "maid_clara",
+      "colorHex": "#F5ECD7"
+    },
+    {
+      "id": "kitchen_scissors",
+      "name": "备用厨房剪刀",
+      "description": "刃口锋利的小剪刀，极易被当成备用凶器。",
+      "kind": "distractor",
+      "initialLocation": { "type": "playerRole", "roleId": "maid_clara" },
+      "tags": ["sharp"],
+      "trueOwnerId": "maid_clara",
+      "colorHex": "#B0BEC5"
+    },
+    {
+      "id": "velvet_handkerchief",
+      "name": "丝绒刺绣手帕",
+      "description": "绣着字母 E 的高档手帕，很适合用来栽赃。",
+      "kind": "personal",
+      "initialLocation": { "type": "playerRole", "roleId": "widow_elena" },
+      "tags": ["personalMark"],
+      "trueOwnerId": "widow_elena",
+      "colorHex": "#F48FB1"
+    },
+    {
+      "id": "rubber_gloves",
+      "name": "医用乳胶手套",
+      "description": "带着淡淡消毒水味的手套。",
+      "kind": "personal",
+      "initialLocation": { "type": "playerRole", "roleId": "doctor_morrison" },
+      "tags": ["chemical"],
+      "trueOwnerId": "doctor_morrison",
+      "colorHex": "#B2DFDB"
+    },
+    {
+      "id": "fake_blood_pack",
+      "name": "舞台假血包",
+      "description": "一捏就爆红浆的整蛊道具，危急时刻可以装受害者。",
+      "kind": "gadget",
+      "initialLocation": { "type": "playerRole", "roleId": "nephew_lucas" },
+      "tags": ["fakeBlood"],
+      "trueOwnerId": "nephew_lucas",
+      "colorHex": "#FF5252"
+    },
+    {
+      "id": "polaroid_camera",
+      "name": "老式胶片相机",
+      "description": "只能拍一次模糊剪影照片的复古相机。",
+      "kind": "gadget",
+      "initialLocation": { "type": "floor", "roomId": "living_room", "x": 456, "y": 216 },
+      "tags": ["camera"],
+      "trueOwnerId": null,
+      "colorHex": "#FFD54F"
+    }
+  ],
+  "initialDecals": [
+    { "x": 268, "y": 756, "colorHex": "#9E1B1B", "shoeType": "none", "kind": "bloodPool" },
+    { "x": 264, "y": 706, "colorHex": "#8C1818", "shoeType": "boot", "kind": "footprint" },
+    { "x": 264, "y": 656, "colorHex": "#7A1515", "shoeType": "boot", "kind": "footprint" },
+    { "x": 808, "y": 524, "colorHex": "#DDE7DE", "shoeType": "none", "kind": "powder" }
+  ],
+  "randomTaskPool": [
+    {
+      "id": "task_wipe_study_trace",
+      "title": "擦掉昨晚和维克多争执留下的痕迹",
+      "description": "去二楼走廊或书房附近，擦掉地上任意 1 处可疑脚印或污渍（别人看你就像真凶在毁灭罪证！）。",
+      "kind": "wipeAnyDecal",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "蹲在案发现场疯狂擦地"
+    },
+    {
+      "id": "task_tamper_alibi_clock",
+      "title": "拨慢挂钟掩盖你昨晚拜访过维克多",
+      "description": "赶往二楼走廊的大挂钟，把时间拨慢 30 分钟，免得警察查到你案发前去过二楼。",
+      "kind": "tamperClock",
+      "targetFixtureId": "corridor_clock",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "公然篡改案发时间"
+    },
+    {
+      "id": "task_swap_shoes_alibi",
+      "title": "偷换鞋子撇清昨晚书房外的鞋印",
+      "description": "你昨晚偷偷找维克多要钱踩脏了地毯，快去男爵或遗孀卧室鞋架偷换一双鞋。",
+      "kind": "swapShoes",
+      "targetFixtureId": "elena_shoerack",
+      "rewardPoints": 40,
+      "looksSuspiciousBecause": "鬼祟换鞋伪造脚印"
+    },
+    {
+      "id": "task_burn_victor_record",
+      "title": "烧毁维克多捏在手里的把柄档案",
+      "description": "拿取书房桌面上的泛黄病历或任意可燃文件，丢进书房壁炉/厨房灶炉彻底烧成灰。",
+      "kind": "burnItem",
+      "targetItemId": "medical_record",
+      "targetFixtureId": "study_fireplace",
+      "rewardPoints": 50,
+      "looksSuspiciousBecause": "壁炉烧纸满头黑烟"
+    },
+    {
+      "id": "task_steal_victor_diamond",
+      "title": "趁乱取回维克多扣押的蓝钻信物",
+      "description": "潜入维克多倒下的书房，打开保险柜取走「午夜之泪蓝钻」，藏进遗孀大衣柜。",
+      "kind": "stashItemInContainer",
+      "targetItemId": "blue_diamond",
+      "targetContainerId": "elena_wardrobe",
+      "rewardPoints": 50,
+      "looksSuspiciousBecause": "冲进凶案现场撬保险柜"
+    },
+    {
+      "id": "task_stamp_will_study",
+      "title": "在维克多书房遗嘱台盖下私印",
+      "description": "带上随身物品前往维克多书房的遗嘱盖印台完成盖印（被撞破就死定了！）。",
+      "kind": "deliverItemToFixture",
+      "targetFixtureId": "study_desk_fixture",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "尸体旁偷偷篡改遗嘱"
+    },
+    {
+      "id": "task_hide_debt_vial",
+      "title": "销毁昨晚用来整蛊维克多的药瓶",
+      "description": "捡起走廊地毯上的「沾粉空药瓶」，丢进厨房灶炉烧毁，千万别让警察发现你下过药。",
+      "kind": "burnItem",
+      "targetItemId": "laxative_vial",
+      "targetFixtureId": "kitchen_stove",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "偷偷销毁神秘药瓶"
+    },
+    {
+      "id": "task_frame_wine_theft",
+      "title": "把偷喝维克多名酒的脏证转移走",
+      "description": "把任意可疑随身物塞进医生旧皮箱或别的宾客口袋，避免维克多账本清算到你头上。",
+      "kind": "plantItemElsewhere",
+      "rewardPoints": 45,
+      "looksSuspiciousBecause": "偷偷往别人包里塞东西"
+    },
+    {
+      "id": "task_cut_power_escape",
+      "title": "制造停电掩护自己溜进维克多书房",
+      "description": "潜入酒窖/地下室拉一次总电闸，制造混乱好让别人看不清你在干什么。",
+      "kind": "triggerBlackout",
+      "targetFixtureId": "cellar_fusebox",
+      "rewardPoints": 40,
+      "looksSuspiciousBecause": "案发后故意拉闸制造黑暗"
+    },
+    {
+      "id": "task_hide_victor_letter",
+      "title": "转移写给维克多的匿名控告信",
+      "description": "把任意信件或随身物藏进客厅圆桌旁抽屉，等天亮警方自己发现真相。",
+      "kind": "stashItemInContainer",
+      "targetContainerId": "living_drawer",
+      "rewardPoints": 40,
+      "looksSuspiciousBecause": "在客厅桌下鬼鬼祟祟藏东西"
+    }
+  ],
+  "endings": [
+    {
+      "id": "perfect_scapegoat",
+      "title": "完美替罪羊",
+      "winner": "killer",
+      "description": "天亮警方破门而入，带走了哭喊着“我真没杀人”的倒霉替罪羊。真正的凶手收起微笑，踩着晨光走出了黑松林山庄。"
+    },
+    {
+      "id": "truth_revealed",
+      "title": "真相大白",
+      "winner": "innocents",
+      "description": "尽管每个人都在拼命掩盖自己的丑事，宾客们最终还是撕破了真凶的伪装！至于那些偷钻、烧病历、偷酒的人……警察翻开账本后另算。"
+    },
+    {
+      "id": "everyone_arrested",
+      "title": "全员崩盘",
+      "winner": "nobody",
+      "description": "时间耗尽却没人达成一致！警察破门后同时搜出了假印章、失窃蓝钻、焦黑病历、空药瓶和偷卖红酒——干脆把六个人一并当共犯带走。"
+    }
+  ]
+}
