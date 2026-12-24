@@ -16,6 +16,12 @@ public enum GameSFX: String, Sendable {
     case betrayalSting
     case buttonRip
     case click
+    case squirtSyrup
+    case tapeRip
+    case reagentFizz
+    case ghostBoo
+    case paperWhoosh
+    case doorRattle
 }
 
 /// Zero-dependency procedural retro-atmospheric sound engine powered by AVAudioEngine.
@@ -257,6 +263,62 @@ public final class SoundManager: ObservableObject {
             return makeBuffer(durationSec: 0.04) { _, t in
                 let env = Float(exp(-t * 95))
                 return Float(sin(2 * .pi * 680 * t)) * env * 0.35
+            }
+
+        case .squirtSyrup:
+            // Goofy bubbly pop + squishy low sweep
+            return makeBuffer(durationSec: 0.28) { _, t in
+                let env = Float(exp(-t * 14))
+                let freq = 240 + 420 * sin(t * 28)
+                let bubble = Float(sin(2 * .pi * freq * t)) * 0.65
+                let hiss = Float.random(in: -0.4...0.4) * Float(exp(-t * 24))
+                return (bubble + hiss) * env * 0.8
+            }
+
+        case .tapeRip:
+            // Crisp ripping noise burst!
+            return makeBuffer(durationSec: 0.30) { _, t in
+                let env = Float(exp(-t * 8.5)) * (t < 0.02 ? Float(t / 0.02) : 1.0)
+                let rasp = Float(sin(2 * .pi * (1200 + t * 900) * t)) * 0.25
+                let tear = Float.random(in: -1...1) * 0.75
+                return (tear + rasp) * env * 0.65
+            }
+
+        case .reagentFizz:
+            // Sparkling high-frequency fizz for blood test
+            return makeBuffer(durationSec: 0.55) { _, t in
+                let env = Float(sin(.pi * min(1.0, t / 0.55)))
+                let fizz = Float.random(in: -0.8...0.8) * (Float(sin(2 * .pi * 18 * t)) * 0.5 + 0.5)
+                let chime = Float(sin(2 * .pi * 1320 * t)) * 0.16 * Float(exp(-t * 5))
+                return (fizz * 0.55 + chime) * env * 0.6
+            }
+
+        case .ghostBoo:
+            // Spooky playful descending ghost wail + thump
+            return makeBuffer(durationSec: 0.62) { _, t in
+                let env = Float(exp(-t * 4.2)) * Float(min(1.0, t * 20))
+                let freq = 540 - t * 380 + sin(t * 32) * 35
+                let wail = Float(sin(2 * .pi * freq * t)) * 0.62
+                let boo = Float(sin(2 * .pi * 92 * t)) * Float(exp(-t * 16)) * 0.55
+                return (wail + boo) * env * 0.85
+            }
+
+        case .paperWhoosh:
+            // Airy fluttering toss sound
+            return makeBuffer(durationSec: 0.26) { _, t in
+                let env = Float(sin(.pi * min(1.0, t / 0.26)))
+                let swoosh = Float.random(in: -0.7...0.7) * Float(sin(2 * .pi * 4 * t) * 0.4 + 0.6)
+                return swoosh * env * 0.55
+            }
+
+        case .doorRattle:
+            // Double wooden knock / handle tug rattle
+            return makeBuffer(durationSec: 0.22) { _, t in
+                let k1 = Float(exp(-t * 36)) * Float(sin(2 * .pi * 145 * t))
+                let t2 = t - 0.10
+                let k2 = t2 >= 0 ? Float(exp(-t2 * 40)) * Float(sin(2 * .pi * 132 * t2)) : 0
+                let click = Float.random(in: -0.45...0.45) * Float(exp(-t * 75))
+                return (k1 + k2 * 0.9 + click) * 0.85
             }
         }
     }

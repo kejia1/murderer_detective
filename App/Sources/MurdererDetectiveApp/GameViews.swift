@@ -10,6 +10,7 @@ final class FocusableSKView: SKView {
     override var acceptsFirstResponder: Bool { true }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
         let ok = window?.makeFirstResponder(self) ?? false
         GameLogger.shared.debug("FOCUS", "FocusableSKView viewDidMoveToWindow makeFirstResponder=\(ok)")
     }
@@ -19,11 +20,16 @@ final class FocusableSKView: SKView {
     }
 }
 
+final class WorldSceneHolder {
+    weak var scene: WorldScene?
+}
+
 struct SpriteKitWorldView: NSViewRepresentable {
     let scenario: ScenarioPack
     let snapshot: GameSnapshot
     let localPlayerId: String?
     let speakingPlayerIds: Set<String>
+    let sceneHolder: WorldSceneHolder
     let onMove: (Double, Double) -> Void
     let onPrimaryAction: () -> Void
     let onHideToggle: () -> Void
@@ -35,9 +41,16 @@ struct SpriteKitWorldView: NSViewRepresentable {
     let onCancelTask: () -> Void
     let onToggleMic: () -> Void
     let onSnapPhoto: () -> Void
+    let onSnapPhotoAimed: (Double, Double) -> Void
+    let onScrubDecal: (Int, Double) -> Void
+    let onGhostSlingshot: (Double, Double) -> Void
+    let onGhostDoorTug: (String, Bool) -> Void
+    let onViewfinderChanged: (Bool) -> Void
     let onConfrontDemand: () -> Void
     let onConfrontForgive: () -> Void
     let onProposePact: () -> Void
+    let onFakeShoeCover: () -> Void
+    let onGhostBoo: () -> Void
 
     func makeNSView(context: Context) -> FocusableSKView {
         let view = FocusableSKView()
@@ -46,11 +59,13 @@ struct SpriteKitWorldView: NSViewRepresentable {
         view.presentScene(scene)
         view.ignoresSiblingOrder = true
         context.coordinator.scene = scene
+        sceneHolder.scene = scene
         return view
     }
 
     func updateNSView(_ nsView: FocusableSKView, context: Context) {
         if let scene = context.coordinator.scene {
+            sceneHolder.scene = scene
             bind(scene)
             scene.updateState(snapshot: snapshot, localPlayerId: localPlayerId, speakingPlayerIds: speakingPlayerIds)
         }
@@ -68,9 +83,16 @@ struct SpriteKitWorldView: NSViewRepresentable {
         scene.onCancelTask = onCancelTask
         scene.onToggleMic = onToggleMic
         scene.onSnapPhoto = onSnapPhoto
+        scene.onSnapPhotoAimed = onSnapPhotoAimed
+        scene.onScrubDecal = onScrubDecal
+        scene.onGhostSlingshot = onGhostSlingshot
+        scene.onGhostDoorTug = onGhostDoorTug
+        scene.onViewfinderChanged = onViewfinderChanged
         scene.onConfrontDemand = onConfrontDemand
         scene.onConfrontForgive = onConfrontForgive
         scene.onProposePact = onProposePact
+        scene.onFakeShoeCover = onFakeShoeCover
+        scene.onGhostBoo = onGhostBoo
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -284,6 +306,15 @@ struct GameContainerView: View {
     @State private var showLogPanel: Bool = false
     @State private var logLines: [String] = []
     @State private var hadLastBreath: Bool = false
+    @State private var smearBloodItem: EvidenceItem?
+    @State private var tamperPolaroidCard: LeverageCard?
+    @State private var sceneHolder = WorldSceneHolder()
+    @State private var selectedGhostNoteIndex: Int = 0
+    @State private var showTaskMiniGame: Bool = false
+    @State private var expandTaskCard: Bool = false
+    @State private var isViewfinderOn: Bool = false
+    @State private var draggingPocketItem: EvidenceItem? = nil
+    @State private var pocketDragLocation: CGPoint = .zero
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -401,263 +432,15 @@ struct GameContainerView: View {
                     .background(Color(red: 0.45, green: 0.12, blue: 0.12).opacity(0.9))
             }
 
-            HStack(spacing: 0) {
-                // Left Panel: Identity, Secret Objective, Pocket, Private Notes
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let role = myRole, let me {
-                            HStack(spacing: 10) {
-                                Image(nsImage: PixelArtFactory.makePixelPortraitImage(role: role, expression: me.stains.contains(.clownNose) ? .clown : (me.isKillerRevealed ? .smirk : .normal), isDetective: me.isDetective, size: 64))
-                                    .interpolation(.none)
-                                    .resizable()
-                                    .frame(width: 56, height: 56)
-                                    .cornerRadius(6)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(role.title) · \(role.name)")
-                                        .font(.system(.callout, design: .monospaced).bold())
-                                    Text(me.isKillerRevealed ? "🔪 你的阵营：真凶" : "🎭 你的阵营：怀鬼宾客")
-                                        .font(.caption.bold())
-                                        .foregroundColor(me.isKillerRevealed ? .red : .green)
-                                    if me.isDetective {
-                                        Text("🏅 主查侦探（有搜身权）")
-                                            .font(.caption).foregroundColor(.yellow)
-                                    }
-                                }
-                            }
-
-                            if !me.stains.isEmpty {
-                                Text("身上破绽：" + me.stains.map(\.displayName).joined(separator: "、"))
-                                    .font(.caption)
-                                    .foregroundColor(.orange)
-                            }
-
-                            let activeTask = me.assignedObjective ?? role.secretObjective
-                            GroupBox("本局随机秘密任务（与死者有关）") {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(activeTask.title)
-                                        .font(.system(.caption, design: .monospaced).bold())
-                                        .foregroundColor(me.objectiveCompleted ? .green : .yellow)
-                                    Text(activeTask.description)
-                                        .font(.caption2)
-                                        .foregroundColor(.gray)
-                                    if let g = snapshot.taskGuidance, !me.objectiveCompleted {
-                                        HStack(spacing: 4) {
-                                            Text("🎯 前往：\(g.targetRoomName) · \(g.targetLabel)")
-                                                .font(.caption2.bold())
-                                                .foregroundColor(.cyan)
-                                        }
-                                        Text(g.actionHint)
-                                            .font(.caption2.bold())
-                                            .foregroundColor(.yellow)
-                                    }
-                                    if let prog = snapshot.activeTaskProgress, !me.objectiveCompleted, (prog.isActivelyChanneling || prog.progress > 0.01) {
-                                        ProgressView(value: prog.progress)
-                                            .tint(prog.isPausedByWitness ? .red : .yellow)
-                                        if prog.isPausedByWitness {
-                                            Text("⏸ 有人进入视线！任务已暂停，等无人时自动继续！")
-                                                .font(.caption2.bold())
-                                                .foregroundColor(.red)
-                                        } else if prog.isActivelyChanneling {
-                                            Text("悄悄执行中 \(Int(prog.progress * 100))%（按 Esc 假装路过）")
-                                                .font(.caption2)
-                                                .foregroundColor(.yellow)
-                                        } else {
-                                            Text("进度已保留 \(Int(prog.progress * 100))%，返回按 [F] 继续")
-                                                .font(.caption2)
-                                                .foregroundColor(.gray)
-                                        }
-                                    }
-                                    if let sus = activeTask.looksSuspiciousBecause {
-                                        Text("⚠️ 风险：\(sus)")
-                                            .font(.caption2)
-                                            .foregroundColor(.orange)
-                                    }
-                                    if me.objectiveCompleted {
-                                        Text("✅ 已完成！(+\(activeTask.rewardPoints)分)").font(.caption2.bold()).foregroundColor(.green)
-                                    }
-                                }
-                            }
-                            if let bonus = me.bonusObjective {
-                                GroupBox("🌟 本局动态悬赏") {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("\(me.bonusCompleted ? "✅" : "🎯") \(bonus.title) (+\(bonus.rewardPoints)分)")
-                                            .font(.caption.bold())
-                                            .foregroundColor(me.bonusCompleted ? .green : .mint)
-                                        Text(bonus.description)
-                                            .font(.caption2)
-                                            .foregroundColor(.gray)
-                                    }
-                                }
-                            }
-                        }
-
-                        if let tip = snapshot.killerSecretTip {
-                            Text(tip)
-                                .font(.caption2.bold())
-                                .padding(8)
-                                .background(Color.red.opacity(0.25))
-                                .cornerRadius(6)
-                        }
-
-                        GroupBox("我的口袋（\(myItems.count)）") {
-                            if myItems.isEmpty {
-                                Text("空空如也").font(.caption).foregroundColor(.gray)
-                            } else {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(myItems) { item in
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("• \(item.name)").font(.caption.bold())
-                                            Text(item.description)
-                                                .font(.caption2).foregroundColor(.gray)
-                                            HStack(spacing: 4) {
-                                                Button("丢弃") { session.send(.dropItem(itemId: item.id)) }
-                                                    .font(.caption2)
-                                                if item.tags.contains("fakeBlood") {
-                                                    Button("摔假血!") { session.send(.useFakeBlood(itemId: item.id)) }
-                                                        .font(.caption2).tint(.red)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let pendingIncoming = snapshot.blackmailOffers.filter { $0.toPlayerId == session.localPlayerId && $0.status == "pending" }
-                        if !pendingIncoming.isEmpty {
-                            GroupBox("🚨 有人用把柄敲诈你！") {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(pendingIncoming) { offer in
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text("\(offer.fromPlayerName) 抓住你：\(offer.cardSummary)")
-                                                .font(.caption2.bold()).foregroundColor(.red)
-                                            Text("要求：\(offer.demandText)\(offer.demandSilence ? "（🤐 封口禁票：接受后本局不准投对方）" : (offer.demandItemTransfer ? "（将交出1件物品）" : ""))")
-                                                .font(.caption2).foregroundColor(.yellow)
-                                            HStack(spacing: 6) {
-                                                Button("接受并让对方撕卡") {
-                                                    session.send(.respondBlackmailOffer(offerId: offer.id, accept: true))
-                                                }
-                                                .font(.caption2).buttonStyle(.borderedProminent).tint(.orange)
-                                                Button("硬刚拒绝") {
-                                                    session.send(.respondBlackmailOffer(offerId: offer.id, accept: false))
-                                                }
-                                                .font(.caption2).buttonStyle(.bordered)
-                                            }
-                                        }
-                                        .padding(6)
-                                        .background(Color.red.opacity(0.18))
-                                        .cornerRadius(6)
-                                    }
-                                }
-                            }
-                        }
-
-                        let myCards = snapshot.leverageCards.filter { $0.holderId == session.localPlayerId && !$0.isTorn }
-                        if !myCards.isEmpty {
-                            GroupBox("📸 拍立得抓拍（\(myCards.count)）") {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(myCards) { card in
-                                            let tRole = scenario.meta.roles.first(where: { $0.id == card.targetRoleId })
-                                            let photo = PixelArtFactory.makePolaroidImage(
-                                                role: tRole,
-                                                stains: card.targetStains,
-                                                roomName: card.roomName,
-                                                clockText: card.clockTimeText,
-                                                suspiciousAct: card.looksSuspiciousBecause
-                                            )
-                                            VStack(spacing: 4) {
-                                                Image(nsImage: photo)
-                                                    .resizable()
-                                                    .aspectRatio(contentMode: .fit)
-                                                    .frame(width: 96, height: 112)
-                                                    .cornerRadius(4)
-                                                    .shadow(radius: 3)
-                                                HStack(spacing: 4) {
-                                                    Button("敲诈") { leverageDemandCard = card }
-                                                        .font(.caption2).buttonStyle(.borderedProminent).tint(.pink)
-                                                    Button("撕掉") { session.send(.tearLeverageCard(cardId: card.id)) }
-                                                        .font(.caption2).buttonStyle(.bordered)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let pendingPacts = snapshot.secretPacts.filter { $0.targetId == session.localPlayerId && $0.status == "pending" }
-                        if !pendingPacts.isEmpty {
-                            GroupBox("🤝 封口血契邀请") {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(pendingPacts) { pact in
-                                        Text("\(pact.proposerName) 邀你结成秘密同盟（守约+30分且免1项轻罪）")
-                                            .font(.caption2.bold()).foregroundColor(.yellow)
-                                        HStack(spacing: 6) {
-                                            Button("签血契！") { session.send(.respondPact(pactId: pact.id, accept: true)) }
-                                                .font(.caption2).buttonStyle(.borderedProminent).tint(.green)
-                                            Button("拒绝") { session.send(.respondPact(pactId: pact.id, accept: false)) }
-                                                .font(.caption2).buttonStyle(.bordered)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if !snapshot.allyBeacons.isEmpty {
-                            GroupBox("📡 盟友雷达（无视黑雾）") {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(snapshot.allyBeacons) { beacon in
-                                        Text("• \(beacon.playerName) · \(beacon.roomName)\(beacon.isPanicking ? " ⚠️ 心慌!" : "")")
-                                            .font(.caption2.bold())
-                                            .foregroundColor(beacon.isPanicking ? .orange : .mint)
-                                    }
-                                }
-                            }
-                        }
-
-                        let activePacts = snapshot.secretPacts.filter { $0.status == "active" }
-                        if !activePacts.isEmpty {
-                            GroupBox("🤝 生效中的塑料同盟") {
-                                ForEach(activePacts) { pact in
-                                    let ally = (pact.proposerId == session.localPlayerId) ? pact.targetName : pact.proposerName
-                                    Text("• 盟友：\(ally)（圆桌投他=当场背刺抢分！）")
-                                        .font(.caption2.bold()).foregroundColor(.cyan)
-                                }
-                            }
-                        }
-
-                        if !snapshot.privateMessages.isEmpty {
-                            GroupBox("私密勒索消息") {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(snapshot.privateMessages.suffix(4)) { note in
-                                        let from = snapshot.players.first(where: { $0.id == note.fromPlayerId })?.displayName ?? "?"
-                                        Text("\(from): \(note.message)").font(.caption2).foregroundColor(.orange)
-                                    }
-                                }
-                            }
-                        }
-
-                        GroupBox("山庄动态") {
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(snapshot.feedMessages.suffix(6), id: \.self) { msg in
-                                    Text(msg).font(.caption2).foregroundColor(.gray)
-                                }
-                            }
-                        }
-                    }
-                    .padding(10)
-                }
-                    .frame(width: 242)
-                    .background(Color.black.opacity(0.45))
-
-                // Main Pixel World Canvas
+            // Full-Bleed Pixel World Canvas with Slim Diegetic Floating Overlays
+            GeometryReader { geo in
                 ZStack {
                     SpriteKitWorldView(
                         scenario: scenario,
                         snapshot: snapshot,
                         localPlayerId: session.localPlayerId,
                         speakingPlayerIds: voice.speakingPlayerIds,
+                        sceneHolder: sceneHolder,
                         onMove: { dx, dy in session.send(.move(dx: dx, dy: dy)) },
                         onPrimaryAction: performPrimaryKeyAction,
                         onHideToggle: performHideToggle,
@@ -666,13 +449,118 @@ struct GameContainerView: View {
                         onPlantPocket: performPlantPocket,
                         onKillNearest: performKillNearest,
                         onRingBell: { session.send(.ringBell) },
-                        onCancelTask: { session.send(.cancelTask) },
+                        onCancelTask: {
+                            showTaskMiniGame = false
+                            session.send(.cancelTask)
+                        },
                         onToggleMic: { voice.toggleMic() },
                         onSnapPhoto: { session.send(.snapPhoto(targetPlayerId: nil)) },
+                        onSnapPhotoAimed: { wx, wy in session.send(.snapPhotoAimed(worldX: wx, worldY: wy)) },
+                        onScrubDecal: { id, amt in session.send(.scrubDecal(decalId: id, amount: amt)) },
+                        onGhostSlingshot: { angle, power in
+                            session.send(.ghostThrowPaperPlane(angle: angle, power: power, templateIndex: selectedGhostNoteIndex))
+                        },
+                        onGhostDoorTug: { doorId, hold in
+                            session.send(.ghostTugDoor(doorId: doorId, hold: hold))
+                        },
+                        onViewfinderChanged: { active in
+                            isViewfinderOn = active
+                        },
                         onConfrontDemand: performConfrontDemand,
                         onConfrontForgive: performConfrontForgive,
-                        onProposePact: performProposePact
+                        onProposePact: performProposePact,
+                        onFakeShoeCover: performFakeShoeCover,
+                        onGhostBoo: { session.send(.ghostBooNearest) }
                     )
+
+                    // Top-Left: Compact Role & Collapsible Secret-Task Chip
+                    if let role = myRole, let me {
+                        VStack {
+                            HStack(alignment: .top) {
+                                compactTaskChip(role: role, me: me)
+                                Spacer()
+                            }
+                            Spacer()
+                        }
+                        .padding(12)
+                    }
+
+                    // Top-Center: Active Viewfinder Aiming Pill
+                    if isViewfinderOn {
+                        VStack {
+                            HStack(spacing: 8) {
+                                Text("📸 取景模式：移动鼠标对准，点击拍照 / [Esc] 取消")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.yellow)
+                                Button("取消") {
+                                    sceneHolder.scene?.isViewfinderActive = false
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.84))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.yellow, lineWidth: 1.5))
+                            .cornerRadius(8)
+                            .padding(.top, 12)
+                            Spacer()
+                        }
+                    }
+
+                    // Top-Right: Incoming Blackmail / Pact Alert Badges
+                    VStack {
+                        HStack(alignment: .top) {
+                            Spacer()
+                            compactIncomingAlerts
+                        }
+                        Spacer()
+                    }
+                    .padding(12)
+
+                    // Bottom-Center (Alive): Draggable Icon Pocket Dock + Developing Polaroid Strip
+                    if let me, me.status == .alive {
+                        VStack {
+                            Spacer()
+                            HStack(alignment: .bottom, spacing: 10) {
+                                draggablePocketDock(viewSize: geo.size)
+                                developingPolaroidStrip
+                            }
+                            .padding(.bottom, 10)
+                            .padding(.horizontal, 12)
+                        }
+                    }
+
+                    // Floating Preview While Dragging Pocket Item onto the Map
+                    if let item = draggingPocketItem {
+                        VStack(spacing: 2) {
+                            Text(item.hasFakeBlood ? "🧪" : (item.tags.contains("bloody") ? "🩸" : "📦"))
+                                .font(.title2)
+                            Text("松手偷塞/丢出")
+                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                .foregroundColor(.black)
+                        }
+                        .padding(6)
+                        .background(Color.yellow.opacity(0.95))
+                        .cornerRadius(6)
+                        .shadow(radius: 10)
+                        .position(pocketDragLocation)
+                        .allowsHitTesting(false)
+                    }
+
+                    if let me, me.isSpooked {
+                        VStack {
+                            Text("👻 啊!! 背后一阵阴风吹过！")
+                                .font(.system(.title2, design: .monospaced).bold())
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 10)
+                                .background(Color.purple.opacity(0.85))
+                                .cornerRadius(10)
+                                .shadow(radius: 16)
+                        }
+                        .allowsHitTesting(false)
+                    }
 
                     if let lb = snapshot.lastBreath, !lb.triggered {
                         Button {
@@ -696,7 +584,74 @@ struct GameContainerView: View {
                         }
                         .buttonStyle(.plain)
                     }
+
+                    // Translucent Tactile Mini-Game Overlays (World Keeps Running Behind!)
+                    if showTaskMiniGame, let me, let role = myRole, me.status == .alive, !me.objectiveCompleted {
+                        let activeTask = me.assignedObjective ?? role.secretObjective
+                        let prog = snapshot.activeTaskProgress?.progress ?? 0.0
+                        TaskMiniGameOverlay(
+                            objective: activeTask,
+                            progress: prog,
+                            onAdvance: { delta, sloppy in
+                                session.send(.advanceTaskProgress(delta: delta, sloppy: sloppy))
+                            },
+                            onClose: { showTaskMiniGame = false }
+                        )
+                    } else if let item = smearBloodItem {
+                        FakeBloodWorkbenchView(
+                            item: item,
+                            onFinish: { overApplied in
+                                session.send(.smearFakeBlood(itemId: item.id, overApplied: overApplied))
+                                smearBloodItem = nil
+                            },
+                            onCancel: { smearBloodItem = nil }
+                        )
+                    } else if let card = tamperPolaroidCard {
+                        PolaroidTamperTableView(
+                            card: card,
+                            role: scenario.meta.roles.first(where: { $0.id == card.targetRoleId }),
+                            roomNames: scenario.map.rooms.map(\.name),
+                            onApply: { fakeRoom, fakeAct, ox, oy, rot in
+                                session.send(.tamperPolaroid(
+                                    cardId: card.id,
+                                    fakeRoomName: fakeRoom,
+                                    fakeActLabel: fakeAct,
+                                    offsetX: ox,
+                                    offsetY: oy,
+                                    rotation: rot
+                                ))
+                                tamperPolaroidCard = nil
+                            },
+                            onCancel: { tamperPolaroidCard = nil }
+                        )
+                    }
+
+                    // Bottom-Right (Dead/Jailed): Slim Ghost Mischief Pill (Aiming Happens on Map!)
+                    if let me, me.status != .alive {
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Spacer()
+                                GhostToyHUDView(
+                                    me: me,
+                                    carriedItems: myItems,
+                                    selectedNoteIndex: $selectedGhostNoteIndex,
+                                    onBoo: {
+                                        session.send(.ghostBooNearest)
+                                    },
+                                    onPlaceBet: { kind in
+                                        session.send(.placeGhostBet(kind: kind))
+                                    },
+                                    onVentPass: { itemId in
+                                        session.send(.jailVentPass(itemId: itemId))
+                                    }
+                                )
+                                .padding(14)
+                            }
+                        }
+                    }
                 }
+                .coordinateSpace(name: "worldSpace")
             }
 
             // Bottom Contextual Action Bar
@@ -704,6 +659,9 @@ struct GameContainerView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color.black.opacity(0.8))
+        }
+        .onChange(of: me?.objectiveCompleted ?? false) { _, done in
+            if done { showTaskMiniGame = false }
         }
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -809,6 +767,332 @@ struct GameContainerView: View {
         }
     }
 
+    // MARK: - Slim Diegetic HUD Components
+
+    @ViewBuilder
+    private func compactTaskChip(role: RoleDef, me: PlayerView) -> some View {
+        let activeTask = me.assignedObjective ?? role.secretObjective
+        let nearTarget: Bool = {
+            guard let g = snapshot.taskGuidance, !me.objectiveCompleted else { return false }
+            return hypot(g.targetX - me.x, g.targetY - me.y) <= 108
+        }()
+        let prog = snapshot.activeTaskProgress?.progress ?? 0.0
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(nsImage: PixelArtFactory.makePixelPortraitImage(role: role, expression: me.stains.contains(.clownNose) ? .clown : (me.isKillerRevealed ? .smirk : .normal), isDetective: me.isDetective, size: 48))
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 34, height: 34)
+                    .cornerRadius(5)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(me.isKillerRevealed ? Color.red : Color.yellow.opacity(0.75), lineWidth: 1.5))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text("\(me.isKillerRevealed ? "🔪" : "🎭") \(role.title)")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(me.isKillerRevealed ? .red : .white)
+                        if me.isDetective {
+                            Text("🏅").font(.system(size: 10))
+                        }
+                        if !me.stains.isEmpty {
+                            Text("💧\(me.stains.count)")
+                                .font(.system(size: 9, weight: .black))
+                                .foregroundColor(.orange)
+                        }
+                    }
+                    Text("\(me.objectiveCompleted ? "✅ " : "📌 ")\(activeTask.title)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(me.objectiveCompleted ? .green : .yellow)
+                        .lineLimit(1)
+                    if !me.objectiveCompleted && prog > 0.01 {
+                        ProgressView(value: min(1.0, prog))
+                            .tint(snapshot.activeTaskProgress?.isPausedByWitness == true ? .red : .yellow)
+                            .frame(width: 138)
+                    }
+                }
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { expandTaskCard.toggle() }
+                } label: {
+                    Image(systemName: expandTaskCard ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+            }
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.16)) { expandTaskCard.toggle() }
+            }
+
+            if nearTarget && me.status == .alive {
+                Button("🖐 动手操作") {
+                    showTaskMiniGame = true
+                }
+                .font(.system(size: 10, weight: .black, design: .monospaced))
+                .buttonStyle(.borderedProminent)
+                .tint(.yellow)
+                .foregroundColor(.black)
+            }
+
+            if !snapshot.allyBeacons.isEmpty {
+                HStack(spacing: 4) {
+                    Circle().fill(Color.mint).frame(width: 6, height: 6)
+                    Text("盟友红线：\(snapshot.allyBeacons.map { "\($0.playerName)(\($0.roomName))" }.joined(separator: "、"))")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.mint)
+                        .lineLimit(1)
+                }
+            }
+
+            if expandTaskCard {
+                Divider().background(Color.white.opacity(0.2))
+                Text(activeTask.description)
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.84))
+                if let g = snapshot.taskGuidance, !me.objectiveCompleted {
+                    Text("🎯 \(g.targetRoomName) · \(g.targetLabel)")
+                        .font(.caption2.bold())
+                        .foregroundColor(.cyan)
+                }
+                if !me.stains.isEmpty {
+                    Text("破绽：" + me.stains.map(\.displayName).joined(separator: "、"))
+                        .font(.caption2.bold())
+                        .foregroundColor(.orange)
+                }
+                if let fakeShoe = me.fakeShoeType, me.fakeFootprintCharge > 0 {
+                    Text("👟 假鞋套：\(fakeShoe.displayName)（剩 \(me.fakeFootprintCharge) 步）")
+                        .font(.caption2.bold())
+                        .foregroundColor(.pink)
+                }
+                if let bonus = me.bonusObjective {
+                    Text("🌟 \(me.bonusCompleted ? "✅" : "🎯") \(bonus.title) (+\(bonus.rewardPoints)分)")
+                        .font(.caption2.bold())
+                        .foregroundColor(me.bonusCompleted ? .green : .mint)
+                }
+                if let tip = snapshot.killerSecretTip {
+                    Text(tip)
+                        .font(.caption2.bold())
+                        .foregroundColor(Color(red: 1.0, green: 0.65, blue: 0.65))
+                }
+                if !snapshot.privateMessages.isEmpty {
+                    ForEach(snapshot.privateMessages.suffix(2)) { note in
+                        let from = snapshot.players.first(where: { $0.id == note.fromPlayerId })?.displayName ?? "?"
+                        Text("💬 \(from): \(note.message)")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: expandTaskCard ? 280 : 230, alignment: .leading)
+        .background(Color.black.opacity(0.70))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(nearTarget ? Color.yellow : Color.white.opacity(0.22), lineWidth: nearTarget ? 2 : 1))
+        .cornerRadius(10)
+    }
+
+    @ViewBuilder
+    private var compactIncomingAlerts: some View {
+        let pendingIncoming = snapshot.blackmailOffers.filter { $0.toPlayerId == session.localPlayerId && $0.status == "pending" }
+        let pendingPacts = snapshot.secretPacts.filter { $0.targetId == session.localPlayerId && $0.status == "pending" }
+
+        VStack(alignment: .trailing, spacing: 6) {
+            ForEach(pendingIncoming) { offer in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("🚨 \(offer.fromPlayerName) 敲诈：\(offer.cardSummary)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.red)
+                        .lineLimit(2)
+                    Text(offer.demandText)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.yellow)
+                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        Button("接受撕卡") {
+                            session.send(.respondBlackmailOffer(offerId: offer.id, accept: true))
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        Button("硬刚") {
+                            session.send(.respondBlackmailOffer(offerId: offer.id, accept: false))
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: 250, alignment: .leading)
+                .background(Color(red: 0.18, green: 0.04, blue: 0.05).opacity(0.90))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.85), lineWidth: 1.5))
+                .cornerRadius(8)
+            }
+
+            ForEach(pendingPacts) { pact in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("🤝 \(pact.proposerName) 邀你签血契")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.yellow)
+                    HStack(spacing: 6) {
+                        Button("签！") {
+                            session.send(.respondPact(pactId: pact.id, accept: true))
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        Button("拒") {
+                            session.send(.respondPact(pactId: pact.id, accept: false))
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(8)
+                .background(Color(red: 0.04, green: 0.14, blue: 0.12).opacity(0.90))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.mint.opacity(0.8), lineWidth: 1.5))
+                .cornerRadius(8)
+            }
+
+            if pendingIncoming.isEmpty && pendingPacts.isEmpty, let latest = snapshot.feedMessages.last {
+                Text(latest)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.55))
+                    .cornerRadius(6)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func draggablePocketDock(viewSize: CGSize) -> some View {
+        HStack(spacing: 6) {
+            if myItems.isEmpty {
+                Text("🎒 口袋空")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.55))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(myItems) { item in
+                    VStack(spacing: 2) {
+                        VStack(spacing: 1) {
+                            Text(item.hasFakeBlood ? "🧪" : (item.tags.contains("bloody") ? "🩸" : (item.tags.contains("fakeBlood") ? "💦" : "📦")))
+                                .font(.system(size: 18))
+                            Text(item.name)
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(item.hasFakeBlood ? .pink : .white)
+                                .lineLimit(1)
+                        }
+                        .frame(width: 62, height: 42)
+                        .background(Color(red: 0.18, green: 0.14, blue: 0.10).opacity(0.92))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(item.hasFakeBlood ? Color.pink : Color.yellow.opacity(0.75), lineWidth: 1.3))
+                        .cornerRadius(7)
+                        .gesture(
+                            DragGesture(coordinateSpace: .named("worldSpace"))
+                                .onChanged { val in
+                                    draggingPocketItem = item
+                                    pocketDragLocation = val.location
+                                }
+                                .onEnded { val in
+                                    if let scene = sceneHolder.scene,
+                                       hypot(val.translation.width, val.translation.height) >= 24 {
+                                        let pt = scene.convertSwiftUILocationToWorld(val.location, viewSize: viewSize)
+                                        session.send(.dragPlantOrDrop(itemId: item.id, worldX: pt.x, worldY: pt.y))
+                                    }
+                                    draggingPocketItem = nil
+                                }
+                        )
+
+                        HStack(spacing: 2) {
+                            if item.tags.contains("fakeBlood") {
+                                Button("摔!") { session.send(.useFakeBlood(itemId: item.id)) }
+                                    .font(.system(size: 8, weight: .black))
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                            } else if !item.hasFakeBlood && !item.tags.contains("murderWeapon") && !item.tags.contains("bloody") {
+                                Button("🧪抹") { smearBloodItem = item }
+                                    .font(.system(size: 8, weight: .bold))
+                                    .buttonStyle(.bordered)
+                                    .tint(.pink)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(6)
+        .background(Color.black.opacity(0.68))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.20), lineWidth: 1))
+        .cornerRadius(10)
+    }
+
+    @ViewBuilder
+    private var developingPolaroidStrip: some View {
+        let myCards = snapshot.leverageCards.filter { $0.holderId == session.localPlayerId && !$0.isTorn }
+        if !myCards.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(myCards.prefix(4)) { card in
+                    let tRole = scenario.meta.roles.first(where: { $0.id == card.targetRoleId })
+                    let displayRoom = (card.isForged && !card.stickerTorn) ? (card.fakeRoomName ?? card.roomName) : card.roomName
+                    let displayAct = (card.isForged && !card.stickerTorn) ? (card.fakeActLabel ?? card.looksSuspiciousBecause) : card.looksSuspiciousBecause
+                    let photo = PixelArtFactory.makePolaroidImage(
+                        role: tRole,
+                        stains: card.targetStains,
+                        roomName: displayRoom,
+                        clockText: card.clockTimeText,
+                        suspiciousAct: displayAct
+                    )
+                    VStack(spacing: 2) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(nsImage: photo)
+                                .resizable()
+                                .frame(width: 44, height: 52)
+                                .blur(radius: card.isBlurry ? 1.8 : 0)
+                                .cornerRadius(3)
+                            if card.isForged && !card.stickerTorn {
+                                Text("P")
+                                    .font(.system(size: 7.5, weight: .black))
+                                    .padding(.horizontal, 3)
+                                    .background(Color.pink)
+                                    .foregroundColor(.white)
+                                    .cornerRadius(2)
+                                    .padding(2)
+                            } else if card.isBlurry {
+                                Text("糊")
+                                    .font(.system(size: 7.5, weight: .black))
+                                    .padding(.horizontal, 3)
+                                    .background(Color.orange)
+                                    .foregroundColor(.black)
+                                    .cornerRadius(2)
+                                    .padding(2)
+                            }
+                        }
+                        HStack(spacing: 2) {
+                            Button("勒") { leverageDemandCard = card }
+                                .font(.system(size: 8, weight: .bold))
+                                .buttonStyle(.borderedProminent)
+                                .tint(.pink)
+                            Button("P") { tamperPolaroidCard = card }
+                                .font(.system(size: 8, weight: .bold))
+                                .buttonStyle(.bordered)
+                            Button("撕") { session.send(.tearLeverageCard(cardId: card.id)) }
+                                .font(.system(size: 8))
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+            .padding(6)
+            .background(Color.black.opacity(0.68))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.pink.opacity(0.45), lineWidth: 1))
+            .cornerRadius(10)
+        }
+    }
+
     @ViewBuilder
     private var contextualActionBar: some View {
         HStack(spacing: 12) {
@@ -825,16 +1109,23 @@ struct GameContainerView: View {
                 }
             } else {
                 keyCap("↑↓←→", "移动")
-                keyCap("F", "连按做任务·交互")
-                keyCap("C", "抓拍")
-                keyCap("1/2/3", "勒索/放过/血契")
+                keyCap("F", "交互·做任务")
+                Button {
+                    sceneHolder.scene?.isViewfinderActive.toggle()
+                } label: {
+                    keyCap("C", isViewfinderOn ? "退出取景" : "取景抓拍")
+                }
+                .buttonStyle(.plain)
                 keyCap("Space", "躲藏")
-                keyCap("G", "偷塞")
-                keyCap("Q", "擦血")
+                keyCap("Q", "擦血·拖拽拖地")
+                keyCap("G", "偷塞·拖拽道具")
                 keyCap("M", voice.isMicMuted ? "开麦" : "闭麦")
                 keyCap("R", "开庭")
                 if me?.isKillerRevealed == true || myItems.contains(where: { $0.tags.contains("sharp") || $0.tags.contains("murderWeapon") || $0.kind == "weapon" }) {
                     keyCap("K", "灭口")
+                }
+                if let me, scenario.map.fixtures.contains(where: { $0.kind == "shoeRack" && hypot($0.x - me.x, $0.y - me.y) <= 95 }) {
+                    keyCap("V", "假鞋套")
                 }
                 Spacer()
                 if let nearOther = snapshot.players.first(where: { $0.id != session.localPlayerId && $0.status == .alive && $0.x >= 0 && hypot($0.x - (me?.x ?? -999), $0.y - (me?.y ?? -999)) <= 92 }) {
@@ -885,6 +1176,7 @@ struct GameContainerView: View {
         }
         // 1. Priority: Guided secret victim-linked task (runs with witness-pause stealth timer!)
         if let g = snapshot.taskGuidance, hypot(g.targetX - me.x, g.targetY - me.y) <= 104 {
+            showTaskMiniGame = true
             session.send(.startOrResumeTask)
             return
         }
@@ -982,6 +1274,14 @@ struct GameContainerView: View {
         session.send(.proposePact(targetPlayerId: nearOther.id))
     }
 
+    private func performFakeShoeCover() {
+        guard let me, me.status == .alive,
+              let sr = scenario.map.fixtures.first(where: { $0.kind == "shoeRack" && hypot($0.x - me.x, $0.y - me.y) <= 95 }) else {
+            return
+        }
+        session.send(.equipFakeShoeCover(fixtureId: sr.id))
+    }
+
     private func formatClock(_ seconds: Double) -> String {
         let baseMinutes = 23 * 60 + 30 + Int(seconds / 60.0)
         let hh = ((baseMinutes / 60) % 24 + 24) % 24
@@ -990,476 +1290,15 @@ struct GameContainerView: View {
     }
 }
 
-// MARK: - Act 3: Ace Attorney-Style Pixel Portrait Roundtable
+// MARK: - Act 3: Top-Down Physical Roundtable Canvas
 
 struct RoundtableView: View {
     @ObservedObject var session: GameSessionController
-    @ObservedObject private var voice: VoiceChatManager
-    @ObservedObject private var sound = SoundManager.shared
     let snapshot: GameSnapshot
     let scenario: ScenarioPack
-    @State private var selectedSuspectId: String?
-    @State private var selectedItemId: String?
-    @State private var customSlogan: String = "看这件铁证！"
-    @State private var slamShake: CGFloat = 0
-    @State private var lastSeenObjectionSeq: Int = 0
-    @State private var showObjectionFlash: Bool = false
-    @State private var lastSeenBetrayalSeq: Int = 0
-    @State private var showBetrayalFlash: Bool = false
-
-    init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
-        self.session = session
-        self.voice = session.voice
-        self.snapshot = snapshot
-        self.scenario = scenario
-    }
-
-    private var me: PlayerView? {
-        snapshot.players.first(where: { $0.id == session.localPlayerId })
-    }
-
-    private var presentableItems: [EvidenceItem] {
-        snapshot.items.filter { $0.location == .player(playerId: session.localPlayerId ?? "") || $0.isEvidenceRevealed }
-    }
-
-    private var courtPeople: [CourtPerson] {
-        snapshot.players.map { CourtPerson(player: $0) }
-    }
-
-    private func briefing(for item: EvidenceItem) -> EvidenceBriefing {
-        EvidenceRelations.briefing(item: item, scenario: scenario, people: courtPeople)
-    }
 
     var body: some View {
-        VStack(spacing: 16) {
-            // Header
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(snapshot.roundtable?.isFinalVote == true ? "⚖️ 黎明终极圆桌庭审" : "🔔 客厅圆桌对质")
-                        .font(.system(.title2, design: .monospaced).bold())
-                        .foregroundColor(.yellow)
-                    Text("席上写的是角色，不是昵称。证物会写明咬住谁；对不上的指控几乎不加嫌疑。")
-                        .font(.caption2)
-                        .foregroundColor(.white.opacity(0.72))
-                }
-                Spacer()
-                if me?.status != .alive {
-                    Text("🔇 你已出局/禁闭，活人听不见你的发言")
-                        .font(.caption.bold())
-                        .foregroundColor(.purple)
-                }
-                Button {
-                    sound.toggleEnabled()
-                } label: {
-                    Label(sound.isEnabled ? "音效" : "静音",
-                          systemImage: sound.isEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                }
-                .buttonStyle(.bordered)
-                .font(.caption)
-
-                Button {
-                    voice.toggleMic()
-                } label: {
-                    Label(voice.isMicMuted ? "圆桌闭麦中" : "圆桌全员开麦",
-                          systemImage: voice.isMicMuted ? "mic.slash.fill" : "mic.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(voice.isMicMuted ? .gray : .green)
-                Text("⏱ 剩余 \(Int(snapshot.remainingPhaseTime)) 秒")
-                    .font(.system(.title3, design: .monospaced).bold())
-                    .foregroundColor(.red)
-            }
-
-            if let banner = snapshot.roundtable?.searchBannerText {
-                Text(banner)
-                    .font(.system(.headline, design: .monospaced))
-                    .foregroundColor(.white)
-                    .padding(10)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.orange.opacity(0.45))
-                    .cornerRadius(8)
-            }
-
-            if let objBanner = snapshot.roundtable?.lastObjectionBanner {
-                Text(objBanner)
-                    .font(.system(.callout, design: .monospaced).bold())
-                    .foregroundColor(.yellow)
-                    .padding(8)
-                    .frame(maxWidth: .infinity)
-                    .background(Color(red: 0.65, green: 0.12, blue: 0.10).opacity(0.92))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.yellow, lineWidth: 2))
-                    .cornerRadius(6)
-            }
-
-            if let betrayalBanner = snapshot.roundtable?.betrayalBanner {
-                Text(betrayalBanner)
-                    .font(.system(.callout, design: .monospaced).bold())
-                    .foregroundColor(.white)
-                    .padding(8)
-                    .frame(maxWidth: .infinity)
-                    .background(Color(red: 0.52, green: 0.05, blue: 0.25).opacity(0.95))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.pink, lineWidth: 2))
-                    .cornerRadius(6)
-            }
-
-            // Pixel Portraits Grid with Live Suspicion Pressure Bars
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
-                ForEach(snapshot.players) { p in
-                    suspectCard(for: p)
-                }
-            }
-
-            if !presentableItems.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("证物和人的关系")
-                        .font(.system(.caption, design: .monospaced).bold())
-                        .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.45))
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(presentableItems) { item in
-                                let note = briefing(for: item)
-                                Button {
-                                    selectedItemId = item.id
-                                    if note.strongPlayerIds.count == 1 {
-                                        selectedSuspectId = note.strongPlayerIds[0]
-                                    }
-                                } label: {
-                                    Text(note.headline)
-                                        .font(.caption)
-                                        .foregroundColor(.white)
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .buttonStyle(.plain)
-                                .padding(8)
-                                .background(selectedItemId == item.id ? Color.yellow.opacity(0.16) : Color.white.opacity(0.05))
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(selectedItemId == item.id ? Color.yellow : Color.white.opacity(0.08), lineWidth: 1))
-                                .cornerRadius(6)
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 132)
-                }
-            }
-
-            // Evidence Slam Bar
-            if me?.status == .alive {
-                HStack(spacing: 12) {
-                    Picker("物证", selection: $selectedItemId) {
-                        Text("选择证物…").tag(String?.none)
-                        ForEach(presentableItems) { item in
-                            let who = briefing(for: item).strongPlayerIds.compactMap { pid in
-                                courtPeople.first(where: { $0.id == pid }).map { EvidenceRelations.label($0, scenario: scenario) }
-                            }.first
-                            Text(who.map { "\(item.name) → \($0)" } ?? item.name).tag(Optional(item.id))
-                        }
-                    }
-                    .frame(width: 280)
-
-                    TextField("拍桌台词", text: $customSlogan)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 210)
-
-                    Button(slamTitle) {
-                        guard let iid = selectedItemId ?? presentableItems.first?.id else { return }
-                        SoundManager.shared.play(.deskSlam, volume: 0.9)
-                        session.send(.presentEvidence(itemId: iid, targetPlayerId: selectedSuspectId, slogan: customSlogan))
-                        withAnimation(.spring(response: 0.12, dampingFraction: 0.25)) {
-                            slamShake = 14
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { slamShake = 0 }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(slamBites ? .yellow : .gray)
-                    .foregroundColor(.black)
-
-                    if me?.isDetective == true, snapshot.roundtable?.detectiveSearchUsed == false, let tid = selectedSuspectId {
-                        Button("🔍 豪赌搜身") {
-                            session.send(.detectiveSearch(targetPlayerId: tid))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.purple)
-                    }
-
-                    Button("弹劾侦探") {
-                        session.send(.voteImpeachDetective)
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("弃票") {
-                        session.send(.castVote(targetPlayerId: "skip"))
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .padding(10)
-                .background(Color.black.opacity(0.45))
-                .cornerRadius(8)
-
-                if let item = selectedPresentableItem {
-                    let note = briefing(for: item)
-                    let target = selectedSuspectId.flatMap { tid in courtPeople.first(where: { $0.id == tid }) }
-                    let fit = EvidenceRelations.accusationFit(
-                        itemName: item.name,
-                        targetLabel: target.map { EvidenceRelations.label($0, scenario: scenario) },
-                        bestStrength: target.map { note.bestStrength(for: $0.id) } ?? 0,
-                        strongLabels: note.strongPlayerIds.compactMap { pid in
-                            courtPeople.first(where: { $0.id == pid }).map { EvidenceRelations.label($0, scenario: scenario) }
-                        }
-                    )
-                    Text(fit)
-                        .font(.caption.bold())
-                        .foregroundColor(slamBites ? .green : .orange)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-
-            // My Caught-Red-Handed Polaroid Photos
-            let myLeverageCards = snapshot.leverageCards.filter { $0.holderId == session.localPlayerId && !$0.isTorn }
-            if !myLeverageCards.isEmpty && me?.status == .alive {
-                HStack(spacing: 10) {
-                    Text("📸 甩出抓拍照片：").font(.caption.bold()).foregroundColor(.orange)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(myLeverageCards) { card in
-                                let tRole = scenario.meta.roles.first(where: { $0.id == card.targetRoleId })
-                                let photo = PixelArtFactory.makePolaroidImage(
-                                    role: tRole,
-                                    stains: card.targetStains,
-                                    roomName: card.roomName,
-                                    clockText: card.clockTimeText,
-                                    suspiciousAct: card.looksSuspiciousBecause
-                                )
-                                Button {
-                                    SoundManager.shared.play(.deskSlam, volume: 0.9)
-                                    session.send(.presentLeverageCard(cardId: card.id, slogan: "看我拍到的铁证！"))
-                                    withAnimation(.spring(response: 0.12, dampingFraction: 0.25)) { slamShake = 14 }
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { slamShake = 0 }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(nsImage: photo)
-                                            .resizable()
-                                            .frame(width: 44, height: 52)
-                                            .cornerRadius(3)
-                                        Text("拍桌曝光 \(card.targetPlayerName)")
-                                            .font(.caption.bold())
-                                    }
-                                    .padding(4)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.pink)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Presented Evidence Feed with Ace Attorney "OBJECTION!" rebuttal buttons
-            if let presented = snapshot.roundtable?.presented, !presented.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(presented) { ev in
-                            let actorName = snapshot.players.first(where: { $0.id == ev.presenterId }).map { EvidenceRelations.label(CourtPerson(player: $0), scenario: scenario) } ?? "?"
-                            let targetName = ev.targetPlayerId.flatMap { tid in snapshot.players.first(where: { $0.id == tid }).map { EvidenceRelations.label(CourtPerson(player: $0), scenario: scenario) } } ?? "全场"
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("💥 \(actorName) 指控 \(targetName)").font(.caption.bold()).foregroundColor(ev.wasObjected ? .gray : .yellow)
-                                Text(ev.relationText).font(.caption).foregroundColor(.white).strikethrough(ev.wasObjected)
-                                if ev.wasObjected {
-                                    Text("⚡️ 已被当庭反对，这条关系作废。").font(.caption2.bold()).foregroundColor(.red)
-                                } else if ev.presenterId != session.localPlayerId && me?.status == .alive {
-                                    let counterId = selectedItemId.flatMap { cid in presentableItems.contains(where: { $0.id == cid && $0.location == .player(playerId: session.localPlayerId ?? "") }) ? cid : nil }
-                                    Button("⚡️ 反对！你撒谎！") {
-                                        session.send(.objectEvidence(presentedId: ev.id, counterItemId: counterId, slogan: "反对！这不能证明什么！"))
-                                    }
-                                    .font(.caption2.bold())
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.red)
-                                }
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(ev.wasObjected ? Color.gray.opacity(0.18) : Color.orange.opacity(0.18))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(ev.wasObjected ? Color.gray : Color.orange, lineWidth: 1))
-                            .cornerRadius(6)
-                        }
-                    }
-                }
-                .frame(maxHeight: 160)
-            }
-        }
-        .padding(24)
-        .offset(x: slamShake)
-        .overlay {
-            if showObjectionFlash {
-                Text("⚡️ 反对！！")
-                    .font(.system(size: 56, weight: .black, design: .monospaced))
-                    .foregroundColor(.yellow)
-                    .padding(.horizontal, 36)
-                    .padding(.vertical, 16)
-                    .background(Color(red: 0.78, green: 0.08, blue: 0.08))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.yellow, lineWidth: 5))
-                    .rotationEffect(.degrees(-6))
-                    .shadow(color: .black.opacity(0.8), radius: 18)
-                    .transition(.scale.combined(with: .opacity))
-            } else if showBetrayalFlash {
-                VStack(spacing: 6) {
-                    Text("💔 背刺！！")
-                        .font(.system(size: 54, weight: .black, design: .monospaced))
-                        .foregroundColor(.white)
-                    Text(snapshot.roundtable?.betrayalBanner ?? "塑料同盟当场反目！")
-                        .font(.system(.callout, design: .monospaced).bold())
-                        .foregroundColor(.yellow)
-                }
-                .padding(.horizontal, 34)
-                .padding(.vertical, 18)
-                .background(Color(red: 0.58, green: 0.04, blue: 0.24).opacity(0.96))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.pink, lineWidth: 5))
-                .rotationEffect(.degrees(4))
-                .shadow(color: .black.opacity(0.85), radius: 22)
-                .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .onChange(of: snapshot.roundtable?.lastObjectionSeq ?? 0) { _, newSeq in
-            if newSeq > lastSeenObjectionSeq {
-                lastSeenObjectionSeq = newSeq
-                SoundManager.shared.play(.objection, volume: 0.92)
-                withAnimation(.spring(response: 0.14, dampingFraction: 0.3)) {
-                    showObjectionFlash = true
-                    slamShake = 18
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = -12 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) {
-                    withAnimation(.easeOut(duration: 0.25)) { showObjectionFlash = false }
-                }
-            }
-        }
-        .onChange(of: snapshot.roundtable?.betrayalSeq ?? 0) { _, newSeq in
-            if newSeq > lastSeenBetrayalSeq {
-                lastSeenBetrayalSeq = newSeq
-                SoundManager.shared.play(.betrayalSting, volume: 0.92)
-                withAnimation(.spring(response: 0.14, dampingFraction: 0.28)) {
-                    showBetrayalFlash = true
-                    slamShake = -18
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = 14 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { slamShake = 0 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) {
-                    withAnimation(.easeOut(duration: 0.3)) { showBetrayalFlash = false }
-                }
-            }
-        }
-        .onChange(of: snapshot.roundtable?.searchBannerText) { _, text in
-            if let text, text.contains("翻车社死") {
-                SoundManager.shared.play(.badgeShatter, volume: 0.9)
-            } else if let text, text.contains("搜身大成功") {
-                SoundManager.shared.play(.deskSlam, volume: 0.85)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func suspectCard(for p: PlayerView) -> some View {
-        let role = scenario.meta.roles.first(where: { $0.id == p.roleId })
-        let isTargeted = (selectedSuspectId == p.id)
-        let linkedStrength = selectedPresentableItem.map { briefing(for: $0).bestStrength(for: p.id) } ?? 0
-        let pointedEvidence = snapshot.roundtable?.presented.filter { !$0.wasObjected && $0.linkedPlayerIds.contains(p.id) } ?? []
-        let voteCount = snapshot.roundtable?.votes.values.filter { $0 == p.id }.count ?? 0
-        let suspicion = snapshot.roundtable?.suspicionScores[p.id] ?? 0
-        let isSpeaking = voice.speakingPlayerIds.contains(p.id)
-        let expr: PortraitExpression = p.stains.contains(.clownNose) ? .clown : ((suspicion >= 50 || voteCount >= 2) ? .sweating : .normal)
-        let cardBg: Color = linkedStrength >= 2 ? Color.yellow.opacity(0.14) : (suspicion >= 80 ? Color.red.opacity(0.36) : (isTargeted ? Color.red.opacity(0.24) : Color.white.opacity(0.06)))
-        let strokeColor: Color = linkedStrength >= 2 ? .yellow : (suspicion >= 80 ? .yellow : (isTargeted ? .red : Color.white.opacity(0.12)))
-        let strokeWidth: CGFloat = suspicion >= 80 ? 2.5 : 1.5
-        let barTint: Color = suspicion >= 75 ? .red : (suspicion >= 40 ? .orange : .green)
-        let statusLine: String = p.status == .alive ? "票数：\(voteCount) · 嫌疑：\(suspicion)" : (p.status == .jailed ? "⛓ 地下室" : "👻 已故")
-        let statusColor: Color = suspicion >= 70 ? .red : (p.status == .alive ? .yellow : .gray)
-
-        VStack(spacing: 6) {
-            HStack {
-                if let role {
-                    Image(nsImage: PixelArtFactory.makePixelPortraitImage(role: role, expression: expr, isDetective: p.isDetective, size: 72))
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 60, height: 60)
-                        .cornerRadius(6)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("\(isSpeaking ? "🔊 " : "")\(p.isDetective ? "🏅 " : "")\(role.map { "\($0.name) · \($0.title)" } ?? p.displayName)")
-                        .font(.system(.callout, design: .monospaced).bold())
-                        .foregroundColor(isSpeaking ? .green : .white)
-                    Text("玩家 \(p.displayName.replacingOccurrences(of: "[AI] ", with: "")) · 鞋印 \(p.shoeType.displayName)")
-                        .font(.caption2).foregroundColor(.gray)
-                    if let role {
-                        Text(role.motive)
-                            .font(.caption2)
-                            .foregroundColor(.white.opacity(0.78))
-                            .lineLimit(2)
-                    }
-                    if !p.stains.isEmpty {
-                        Text("身上：" + p.stains.map(\.displayName).joined(separator: "·"))
-                            .font(.caption2).foregroundColor(.orange)
-                    }
-                    if linkedStrength >= 2 {
-                        Text("当前证物咬住这个人")
-                            .font(.caption2.bold())
-                            .foregroundColor(.yellow)
-                    } else if linkedStrength == 1 {
-                        Text("只对上鞋印，不够定案")
-                            .font(.caption2)
-                            .foregroundColor(.orange)
-                    }
-                    if !pointedEvidence.isEmpty {
-                        Text("已甩出：" + pointedEvidence.map(\.itemName).joined(separator: "、"))
-                            .font(.caption2.bold())
-                            .foregroundColor(.orange)
-                            .lineLimit(2)
-                    }
-                    Text(statusLine)
-                        .font(.caption2.bold())
-                        .foregroundColor(statusColor)
-                }
-            }
-
-            ProgressView(value: Double(min(100, suspicion)), total: 100.0)
-                .tint(barTint)
-
-            if p.status == .alive && me?.status == .alive {
-                let isSilencedTarget = me?.silencedAgainstPlayerIds.contains(p.id) == true
-                HStack(spacing: 6) {
-                    Button(isTargeted ? "已锁定" : "选为目标") {
-                        selectedSuspectId = p.id
-                    }
-                    .font(.caption2)
-                    .buttonStyle(.bordered)
-                    Button(isSilencedTarget ? "🤐 已封口" : "投票抓人") {
-                        session.send(.castVote(targetPlayerId: p.id))
-                    }
-                    .font(.caption2)
-                    .buttonStyle(.borderedProminent)
-                    .tint(isSilencedTarget ? .gray : .red)
-                    .disabled(isSilencedTarget)
-                }
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity)
-        .background(cardBg)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(strokeColor, lineWidth: strokeWidth))
-        .cornerRadius(8)
-    }
-
-    private var selectedPresentableItem: EvidenceItem? {
-        guard let iid = selectedItemId else { return nil }
-        return presentableItems.first(where: { $0.id == iid })
-    }
-
-    private var slamBites: Bool {
-        guard let item = selectedPresentableItem, let tid = selectedSuspectId else { return false }
-        return briefing(for: item).bestStrength(for: tid) >= 2
-    }
-
-    private var slamTitle: String {
-        slamBites ? "💥 拍桌甩证（咬得住）" : "💥 拍桌甩证（对不上）"
+        RoundtableCanvasView(session: session, snapshot: snapshot, scenario: scenario)
     }
 }
 

@@ -127,7 +127,10 @@ public struct PlayerArchive: Codable, Sendable, Equatable {
         TitleCatalogEntry(id: "busy_peeper", title: "全屋最忙偷窥狂", hint: "成为全场动作最频繁的人", emoji: "👀"),
         TitleCatalogEntry(id: "dirty_hands", title: "物理栽赃大师", hint: "往容器或别人口袋塞脏物次数最多", emoji: "🧤"),
         TitleCatalogEntry(id: "friendly_fire", title: "精准误伤王", hint: "以侦探身份搜查清白玩家翻车", emoji: "🤡"),
-        TitleCatalogEntry(id: "ghost_troll", title: "午夜骚扰鬼", hint: "出局后仍疯狂制造灵异动静", emoji: "👻")
+        TitleCatalogEntry(id: "ghost_troll", title: "午夜骚扰鬼", hint: "出局后仍疯狂制造灵异动静", emoji: "👻"),
+        TitleCatalogEntry(id: "forger_king", title: "全屋头号P图怪", hint: "涂假血、贴贴纸造假栽赃或被当庭戳穿", emoji: "✂️"),
+        TitleCatalogEntry(id: "ghost_menace", title: "午夜最大搅屎棍", hint: "出局后靠拽门、纸飞机和吓人拿满恶作剧分", emoji: "🌪"),
+        TitleCatalogEntry(id: "midnight_oracle", title: "午夜预言家", hint: "出局后悄悄下赌注并成功押中结局", emoji: "🔮")
     ]
 
     public static let bounties: [BountyEntry] = [

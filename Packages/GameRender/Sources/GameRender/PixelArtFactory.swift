@@ -246,6 +246,16 @@ public enum PixelArtFactory {
             if stains.contains(.clownNose) {
                 px(7, 15, 2, 2, "#FF2222")
             }
+            if stains.contains(.syrupHand) {
+                // Bright sticky pink fake-blood syrup on both hands!
+                px(2, 6, 2, 2, "#FF5C8D")
+                px(12, 6, 2, 2, "#FF5C8D")
+            }
+            if stains.contains(.inkSmudge) {
+                // Sloppy dark sticker-ink smudge on cheek!
+                px(4, 15, 2, 1, "#1C2541")
+                px(10, 14, 1, 2, "#2B3A67")
+            }
 
             // Copper Detective Badge on chest
             if isDetective {

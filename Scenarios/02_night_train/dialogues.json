@@ -26,7 +26,10 @@
     { "id": "busy_peeper", "title": "全屋最忙偷窥狂", "description": "哪儿有鬼祟动静哪儿就有你", "metric": "mostActions" },
     { "id": "dirty_hands", "title": "物理栽赃大师", "description": "塞东西比真凶还熟练", "metric": "mostPlants" },
     { "id": "friendly_fire", "title": "精准误伤王", "description": "带头投错人，好人最大内鬼", "metric": "clownDetective" },
-    { "id": "ghost_troll", "title": "午夜骚扰鬼", "description": "出局了也不忘把活人吓一跳", "metric": "mostHaunts" }
+    { "id": "ghost_troll", "title": "午夜骚扰鬼", "description": "出局了也不忘把活人吓一跳", "metric": "mostHaunts" },
+    { "id": "forger_king", "title": "全屋头号P图怪", "description": "抹假血贴假纸条，演技比真凶还浮夸", "metric": "forgerKing" },
+    { "id": "ghost_menace", "title": "午夜最大搅屎棍", "description": "死了也不消停，纸飞机贴脸吓得全场发抖", "metric": "ghostMenace" },
+    { "id": "midnight_oracle", "title": "午夜预言家", "description": "在场外用幽灵赌注精准押中本局结局", "metric": "midnightOracle" }
   ],
   "roundtablePrompts": [
     "刚过餐车门你跑什么？",

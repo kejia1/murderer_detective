@@ -24,6 +24,8 @@ public enum VisualStain: String, Codable, Sendable, CaseIterable, Hashable {
     case crookedHat
     case bandAid
     case clownNose
+    case syrupHand
+    case inkSmudge
 
     public var displayName: String {
         switch self {
@@ -34,6 +36,8 @@ public enum VisualStain: String, Codable, Sendable, CaseIterable, Hashable {
         case .crookedHat: return "帽子歪斜"
         case .bandAid: return "创可贴"
         case .clownNose: return "小丑红鼻"
+        case .syrupHand: return "糖浆粘手"
+        case .inkSmudge: return "墨水蹭脸"
         }
     }
 }

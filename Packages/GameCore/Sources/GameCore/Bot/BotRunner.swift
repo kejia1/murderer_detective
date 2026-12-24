@@ -49,10 +49,18 @@ public struct BotRunner: Sendable {
 
             case .freeRoam:
                 if p.status == .dead || p.status == .jailed {
-                    if let f = scenario.map.fixtures.randomElement(), Int.random(in: 0..<100) < 35 {
+                    if p.ghostBet == nil, Int.random(in: 0..<100) < 35, let bet = GhostBetKind.allCases.randomElement() {
+                        _ = await engine.handleCommand(.placeGhostBet(kind: bet), from: id)
+                    }
+                    let roll = Int.random(in: 0..<100)
+                    if roll < 28 {
+                        _ = await engine.handleCommand(.ghostThrowPaperPlane(angle: Double.random(in: 0...(Double.pi * 2)), power: Double.random(in: 0.45...1.0), templateIndex: Int.random(in: 0..<3)), from: id)
+                    } else if roll < 50 {
+                        _ = await engine.handleCommand(.ghostBooNearest, from: id)
+                    } else if roll < 78, let f = scenario.map.fixtures.randomElement() {
                         _ = await engine.handleCommand(.ghostHaunt(fixtureId: f.id), from: id)
                     }
-                    decisionCooldown[id] = Double.random(in: 4.5...8.0)
+                    decisionCooldown[id] = Double.random(in: 4.0...7.2)
                     continue
                 }
 
@@ -112,6 +120,15 @@ public struct BotRunner: Sendable {
                             _ = await engine.handleCommand(.plantItemOnPlayer(itemId: carried.id, targetPlayerId: target.id), from: id)
                         }
                     }
+                }
+
+                // 3b. Opportunistic light forgery: bots carrying a clean non-weapon item sometimes smear fake blood!
+                if Int.random(in: 0..<100) < 12,
+                   let cleanItem = snap.items.first(where: {
+                       $0.location == .player(playerId: id) && !$0.hasFakeBlood && !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody")
+                   }) {
+                    let overApplied = Int.random(in: 0..<100) < 30
+                    _ = await engine.handleCommand(.smearFakeBlood(itemId: cleanItem.id, overApplied: overApplied), from: id)
                 }
 
                 // 4. Pursue own secret victim-linked task using taskGuidance!
@@ -207,6 +224,14 @@ public struct BotRunner: Sendable {
                 if let againstMe = rt.presented.first(where: { $0.targetPlayerId == id && !$0.wasObjected }),
                    !rt.objectedByPlayers.contains(id), Int.random(in: 0..<100) < 75 {
                     _ = await engine.handleCommand(.objectEvidence(presentedId: againstMe.id, counterItemId: nil, slogan: "反对！我当时根本不在那儿！"), from: id)
+                }
+                // 2b. Dramatic roundtable reveals: test bloody evidence or rip Polaroid stickers!
+                if let bloodEv = rt.presented.first(where: { $0.canTestBlood && $0.inspectionState == "none" && $0.presenterId != id }),
+                   Int.random(in: 0..<100) < 42 {
+                    _ = await engine.handleCommand(.inspectEvidence(presentedId: bloodEv.id), from: id)
+                } else if let photoEv = rt.presented.first(where: { $0.isPolaroid && $0.canRipSticker && $0.inspectionState == "none" && $0.presenterId != id }),
+                          Int.random(in: 0..<100) < 38 {
+                    _ = await engine.handleCommand(.tearPolaroidSticker(presentedId: photoEv.id), from: id)
                 }
                 // 3. Detective bot uses search on highest-suspicion suspect!
                 if p.isDetective, !rt.detectiveSearchUsed,

@@ -52,7 +52,16 @@ public actor MatchEngine {
     private var blackmailOffers: [BlackmailOffer] = []
     private var secretPacts: [SecretPact] = []
     private var lastBreathSessions: [String: LastBreathState] = [:]
+    private var paperPlanes: [PaperPlaneEntity] = []
+    private var doorTugs: [String: DoorTugState] = [:]
+    private var soundRipples: [SoundRipple] = []
+    private var nextRippleID: Int = 1
     private var feedMessages: [String] = []
+    private let ghostNoteTemplates: [String] = [
+        "小心刚跟你擦肩的人，他袖口不干净。",
+        "别回那间房，门外有双假脚印在等你。",
+        "刚才停电时，我看到有人鬼祟往你那屋钻了！"
+    ]
 
     private var replayFrames: [ReplayFrame] = []
     private var replayHighlights: [ReplayHighlight] = []
@@ -318,6 +327,48 @@ public actor MatchEngine {
 
         case .ghostHaunt(let fixtureId):
             return handleGhostHaunt(playerId: playerId, fixtureId: fixtureId)
+
+        case .smearFakeBlood(let itemId, let overApplied):
+            return handleSmearFakeBlood(playerId: playerId, itemId: itemId, overApplied: overApplied)
+
+        case .equipFakeShoeCover(let fixtureId):
+            return handleEquipFakeShoeCover(playerId: playerId, fixtureId: fixtureId)
+
+        case .tamperPolaroid(let cardId, let fakeRoomName, let fakeActLabel, let offsetX, let offsetY, let rotation):
+            return handleTamperPolaroid(playerId: playerId, cardId: cardId, fakeRoomName: fakeRoomName, fakeActLabel: fakeActLabel, offsetX: offsetX, offsetY: offsetY, rotation: rotation)
+
+        case .inspectEvidence(let presentedId):
+            return handleInspectEvidence(playerId: playerId, presentedId: presentedId)
+
+        case .tearPolaroidSticker(let presentedId):
+            return handleTearPolaroidSticker(playerId: playerId, presentedId: presentedId)
+
+        case .ghostTugDoor(let doorId, let hold):
+            return handleGhostTugDoor(playerId: playerId, doorId: doorId, hold: hold)
+
+        case .ghostThrowPaperPlane(let angle, let power, let templateIndex):
+            return handleGhostThrowPaperPlane(playerId: playerId, angle: angle, power: power, templateIndex: templateIndex)
+
+        case .ghostBooNearest:
+            return handleGhostBooNearest(playerId: playerId)
+
+        case .placeGhostBet(let kind):
+            return handlePlaceGhostBet(playerId: playerId, kind: kind)
+
+        case .jailVentPass(let itemId):
+            return handleJailVentPass(playerId: playerId, itemId: itemId)
+
+        case .dragPlantOrDrop(let itemId, let worldX, let worldY):
+            return handleDragPlantOrDrop(playerId: playerId, itemId: itemId, worldX: worldX, worldY: worldY)
+
+        case .scrubDecal(let decalId, let amount):
+            return handleScrubDecal(playerId: playerId, decalId: decalId, amount: amount)
+
+        case .advanceTaskProgress(let delta, let sloppy):
+            return handleAdvanceTaskProgress(playerId: playerId, delta: delta, sloppy: sloppy)
+
+        case .snapPhotoAimed(let worldX, let worldY):
+            return handleSnapPhotoAimed(playerId: playerId, worldX: worldX, worldY: worldY)
         }
     }
 
@@ -329,6 +380,9 @@ public actor MatchEngine {
 
         matchTime += dt
         if phaseTimer > 0 { phaseTimer = max(0, phaseTimer - dt) }
+        if !soundRipples.isEmpty {
+            soundRipples.removeAll { matchTime >= $0.expiresAt }
+        }
 
         if let end = announcementEndsAt as Double?, matchTime >= end {
             activeAnnouncement = nil
@@ -377,7 +431,10 @@ public actor MatchEngine {
             lastBreathSessions.removeValue(forKey: vid)
         }
 
+        // Physical paper plane flight & collision delivery
         if phase == .freeRoam {
+            advancePaperPlanes(dt: dt)
+            advanceDoorTugs(dt: dt)
             advanceActiveTasks(dt: dt)
         }
 
@@ -475,7 +532,12 @@ public actor MatchEngine {
                     bonusCompleted: p.bonusCompleted,
                     silencedAgainstPlayerIds: (isSelf || phase == .replaySummary || phase == .roundtable) ? Array(p.silencedAgainstPlayerIds).sorted() : [],
                     visibleAct: isSelf ? nil : witnessedAct(for: p),
-                    carriedItemIds: (isSelf || phase == .replaySummary || (roundtable != nil && items.values.contains { $0.location == .player(playerId: pid) && $0.isEvidenceRevealed })) ? carried : []
+                    carriedItemIds: (isSelf || phase == .replaySummary || (roundtable != nil && items.values.contains { $0.location == .player(playerId: pid) && $0.isEvidenceRevealed })) ? carried : [],
+                    fakeShoeType: isSelf ? p.fakeShoeType : nil,
+                    fakeFootprintCharge: isSelf ? p.fakeFootprintCharge : 0,
+                    isSpooked: p.spookedUntil > matchTime,
+                    ghostBet: (isSelf || phase == .replaySummary) ? p.ghostBet : nil,
+                    ghostPrankPoints: p.stats.ghostPrankPoints
                 ))
             } else {
                 // In roundtable/lobby we always include all players; during freeRoam keep minimal roster entry off-screen hidden
@@ -504,7 +566,12 @@ public actor MatchEngine {
                     bonusCompleted: false,
                     silencedAgainstPlayerIds: [],
                     visibleAct: nil,
-                    carriedItemIds: []
+                    carriedItemIds: [],
+                    fakeShoeType: nil,
+                    fakeFootprintCharge: 0,
+                    isSpooked: false,
+                    ghostBet: nil,
+                    ghostPrankPoints: 0
                 ))
             }
         }
@@ -609,6 +676,9 @@ public actor MatchEngine {
             killerSecretTip: killerTip,
             taskGuidance: myGuidance,
             activeTaskProgress: myProgress,
+            paperPlanes: paperPlanes,
+            doorTugs: Array(doorTugs.values),
+            soundRipples: soundRipples,
             replay: phase == .replaySummary ? lastReplay : nil,
             feedMessages: Array(feedMessages.suffix(8))
         )
@@ -690,6 +760,8 @@ public actor MatchEngine {
         blackmailOffers.removeAll()
         secretPacts.removeAll()
         lastBreathSessions.removeAll()
+        paperPlanes.removeAll()
+        doorTugs.removeAll()
         lastPhotoTime.removeAll()
         activeTaskSessions.removeAll()
         replayFrames.removeAll()
@@ -720,11 +792,19 @@ public actor MatchEngine {
             p.bonusObjective = nil
             p.bonusCompleted = false
             p.silencedAgainstPlayerIds = []
+            p.fakeShoeType = nil
+            p.fakeFootprintCharge = 0
+            p.spookedUntil = -999
+            p.ghostBet = nil
+            p.lastGhostDoorTime = -999
+            p.lastGhostPlaneTime = -999
+            p.lastGhostScareTime = -999
             p.score = 0
             p.stats = PlayerStats()
             kept[pid] = p
         }
         players = kept
+        soundRipples = []
         pushFeed("已返回大厅，等待下一局开始。")
         return CommandOutcome(accepted: true)
     }
@@ -971,8 +1051,28 @@ public actor MatchEngine {
             }
         }
 
-        // Drop footprint decal every 26px while charged
-        if p.footprintCharge > 0 && p.lastFootprintPos.distance(to: Point2D(x: p.x, y: p.y)) >= 26 {
+        // Drop fake shoe-cover footprints when walking (player literally walks the deceptive trail!)
+        if p.fakeFootprintCharge > 0 && p.lastFootprintPos.distance(to: Point2D(x: p.x, y: p.y)) >= 28 {
+            let fakeShoe = p.fakeShoeType ?? p.shoeType
+            let opacity = max(0.24, 0.72 * Double(p.fakeFootprintCharge) / 5.0)
+            appendDecal(DecalRecord(
+                id: nextDecalID,
+                x: p.x,
+                y: p.y,
+                angle: p.facingAngle,
+                colorHex: "#D1495B",
+                shoeType: fakeShoe,
+                kind: "footprint",
+                opacity: opacity,
+                createdAt: matchTime,
+                isFakeFootprint: true
+            ))
+            p.fakeFootprintCharge -= 1
+            if p.fakeFootprintCharge <= 0 {
+                p.fakeShoeType = nil
+            }
+            p.lastFootprintPos = Point2D(x: p.x, y: p.y)
+        } else if p.fakeFootprintCharge <= 0 && p.footprintCharge > 0 && p.lastFootprintPos.distance(to: Point2D(x: p.x, y: p.y)) >= 26 {
             let opacity = max(0.28, Double(p.footprintCharge) / 6.0)
             appendDecal(DecalRecord(
                 id: nextDecalID,
@@ -987,6 +1087,28 @@ public actor MatchEngine {
             ))
             p.footprintCharge -= 1
             p.lastFootprintPos = Point2D(x: p.x, y: p.y)
+        }
+
+        // Living player bumping against a ghost-tugged door fights the tug-of-war!
+        if p.status == .alive {
+            for d in scenario.map.doors where doorTugs[d.id] != nil {
+                if hypot(clampedX - d.x, clampedY - d.y) <= 52 {
+                    if var tug = doorTugs[d.id] {
+                        tug.gripStrength -= 0.16
+                        if tug.gripStrength <= 0 {
+                            doorTugs.removeValue(forKey: d.id)
+                            if var ds = doors[d.id] {
+                                ds.isLocked = false
+                                ds.lockExpiresAt = nil
+                                doors[d.id] = ds
+                            }
+                            announce("🚪 门板被硬生生撞开了！冷风吹过走廊……")
+                        } else {
+                            doorTugs[d.id] = tug
+                        }
+                    }
+                }
+            }
         }
 
         players[p.id] = p
@@ -1065,6 +1187,7 @@ public actor MatchEngine {
         item.location = .floor(roomId: p.roomId, x: p.x, y: p.y)
         item.lastTouchedBy = playerId
         items[itemId] = item
+        emitSoundRipple(x: p.x, y: p.y, label: "哐当", radius: 135, colorHex: "#FFAB91")
         return CommandOutcome(accepted: true)
     }
 
@@ -2075,23 +2198,33 @@ public actor MatchEngine {
         leverageCards[idx].isPresented = true
         let card = leverageCards[idx]
         let shout = slogan.isEmpty ? "我抓了他个现行！" : slogan
-        let relation = "目击咬住 \(card.targetPlayerName)：[\(card.clockTimeText) \(card.roomName)] 有人撞见这个人\(card.looksSuspiciousBecause)。"
+        let displayRoom = card.stickerTorn ? card.roomName : (card.fakeRoomName ?? card.roomName)
+        let displayAct = card.stickerTorn ? card.looksSuspiciousBecause : (card.fakeActLabel ?? card.looksSuspiciousBecause)
+        let relation = "目击咬住 \(card.targetPlayerName)：[\(card.clockTimeText) \(displayRoom)] 有人撞见这个人\(displayAct)。"
         let entry = PresentedEvidence(
             id: UUID().uuidString,
             presenterId: playerId,
             targetPlayerId: card.targetPlayerId,
             itemId: card.id,
-            itemName: "抓现行把柄卡：\(card.looksSuspiciousBecause)",
-            tags: ["目击铁证", card.clockTimeText, card.roomName],
+            itemName: "抓现行把柄卡：\(displayAct)",
+            tags: ["目击铁证", card.clockTimeText, displayRoom],
             slogan: shout,
             relationText: relation,
             linkedPlayerIds: [card.targetPlayerId],
-            timestamp: matchTime
+            timestamp: matchTime,
+            isPolaroid: true,
+            canRipSticker: card.isForged || !card.stickerTorn,
+            displayRoomName: displayRoom,
+            displayActLabel: displayAct,
+            stickerOffsetX: card.stickerTorn ? 0 : card.stickerOffsetX,
+            stickerOffsetY: card.stickerTorn ? 0 : card.stickerOffsetY,
+            stickerRotation: card.stickerTorn ? 0 : card.stickerRotation,
+            targetRoleId: card.targetRoleId
         )
         rt.presented.append(entry)
         rt.suspicionScores[card.targetPlayerId, default: 0] = min(100, rt.suspicionScores[card.targetPlayerId, default: 0] + 38)
         roundtable = rt
-        announce("📸 \(actor.displayName) 拍桌甩出把柄卡：「[\(card.clockTimeText) \(card.roomName)] 撞见 \(card.targetPlayerName) \(card.looksSuspiciousBecause)！」")
+        announce("📸 \(actor.displayName) 拍桌甩出把柄卡：「[\(card.clockTimeText) \(displayRoom)] 撞见 \(card.targetPlayerName) \(displayAct)！」")
         recordHighlight(kind: "present", actor: actor.displayName, target: card.targetPlayerName, item: "抓现行把柄卡", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
         return CommandOutcome(accepted: true, message: "已拍桌甩出抓现行把柄卡！")
     }
@@ -2136,7 +2269,8 @@ public actor MatchEngine {
             slogan: shout,
             relationText: briefing.headline + " " + fit,
             linkedPlayerIds: briefing.strongPlayerIds,
-            timestamp: matchTime
+            timestamp: matchTime,
+            canTestBlood: item.tags.contains("bloody") || item.hasFakeBlood
         )
         rt.presented.append(entry)
         if let tid = targetId {
@@ -2376,10 +2510,648 @@ public actor MatchEngine {
         }
         p.lastGhostHauntTime = matchTime
         p.stats.hauntsCount += 1
+        p.stats.ghostPrankPoints += 8
         players[playerId] = p
         announce("👻 「\(f.name)」突然发出诡异的响动！")
         recordHighlight(kind: "ghostHaunt", actor: p.displayName, target: f.name, item: nil, x: f.x, y: f.y)
-        return CommandOutcome(accepted: true, message: "已制造灵异动静！")
+        return CommandOutcome(accepted: true, message: "已制造灵异动静！（恶作剧+8）")
+    }
+
+    // MARK: - Tactile Forgery, Inspection & Ghost Mischief
+
+    private func handleSmearFakeBlood(playerId: String, itemId: String, overApplied: Bool) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false, message: "当前无法涂抹假血")
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false, message: "这件物品不在你口袋里")
+        }
+        guard !item.tags.contains("murderWeapon") else {
+            return CommandOutcome(accepted: false, message: "真凶器已经沾满真血了")
+        }
+        item.hasFakeBlood = true
+        item.forgedByPlayerId = playerId
+        item.tags.insert("bloody")
+        item.tags.insert("fakeBloodSmeared")
+        items[itemId] = item
+
+        p.stats.forgeriesCount += 1
+        p.stats.actionsCount += 1
+        if overApplied {
+            p.stains.insert(.syrupHand)
+            appendDecal(DecalRecord(
+                id: nextDecalID,
+                x: p.x,
+                y: p.y,
+                angle: p.facingAngle,
+                colorHex: "#FF5C8D",
+                shoeType: .none,
+                kind: "fakeBlood",
+                opacity: 0.85,
+                createdAt: matchTime
+            ))
+        }
+        players[playerId] = p
+        recordHighlight(kind: "plant", actor: p.displayName, target: "假血浆", item: item.name, x: p.x, y: p.y)
+        let msg = overApplied
+            ? "噗嗤！假血挤爆了！「\(item.name)」变成假凶器，但你手心沾了糖浆破绽！"
+            : "已悄悄给「\(item.name)」涂上逼真假血！快塞进死对头口袋！"
+        return CommandOutcome(accepted: true, message: msg)
+    }
+
+    private func handleEquipFakeShoeCover(playerId: String, fixtureId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let f = scenario.map.fixtures.first(where: { $0.id == fixtureId && $0.kind == "shoeRack" }),
+              let rawShoe = f.payload, let fakeShoe = ShoeType(rawValue: rawShoe) else {
+            return CommandOutcome(accepted: false, message: "找不到鞋架")
+        }
+        guard hypot(p.x - f.x, p.y - f.y) <= interactRange else {
+            return CommandOutcome(accepted: false, message: "离鞋架太远")
+        }
+        p.fakeShoeType = fakeShoe
+        p.fakeFootprintCharge = 5
+        p.lastFootprintPos = Point2D(x: p.x, y: p.y)
+        p.stats.forgeriesCount += 1
+        p.stats.actionsCount += 1
+        players[playerId] = p
+        recordHighlight(kind: "swapShoes", actor: p.displayName, target: "假\(fakeShoe.displayName)套", item: nil, x: f.x, y: f.y)
+        return CommandOutcome(accepted: true, message: "套上假「\(fakeShoe.displayName)」鞋套！接下来 5 步会亲手踩出假脚印！")
+    }
+
+    private func handleTamperPolaroid(
+        playerId: String,
+        cardId: String,
+        fakeRoomName: String?,
+        fakeActLabel: String?,
+        offsetX: Double,
+        offsetY: Double,
+        rotation: Double
+    ) -> CommandOutcome {
+        guard phase == .freeRoam || phase == .roundtable, var p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let idx = leverageCards.firstIndex(where: { $0.id == cardId && $0.holderId == playerId && !$0.isTorn }) else {
+            return CommandOutcome(accepted: false, message: "拍立得照片无效或已撕毁")
+        }
+        let changedRoom = (fakeRoomName?.isEmpty == false && fakeRoomName != leverageCards[idx].roomName) ? fakeRoomName : nil
+        let changedAct = (fakeActLabel?.isEmpty == false && fakeActLabel != leverageCards[idx].looksSuspiciousBecause) ? fakeActLabel : nil
+        guard changedRoom != nil || changedAct != nil else {
+            return CommandOutcome(accepted: false, message: "请至少把一张假贴纸盖到照片上！")
+        }
+        leverageCards[idx].fakeRoomName = changedRoom
+        leverageCards[idx].fakeActLabel = changedAct
+        leverageCards[idx].stickerOffsetX = clamp(offsetX, min: -38, max: 38)
+        leverageCards[idx].stickerOffsetY = clamp(offsetY, min: -28, max: 28)
+        leverageCards[idx].stickerRotation = clamp(rotation, min: -28, max: 28)
+        leverageCards[idx].isForged = true
+        leverageCards[idx].stickerTorn = false
+
+        p.stats.forgeriesCount += 1
+        p.stats.actionsCount += 1
+        let sloppy = abs(offsetX) > 10 || abs(offsetY) > 10 || abs(rotation) > 8
+        if sloppy || Int.random(in: 0..<100) < 45 {
+            p.stains.insert(.inkSmudge)
+        }
+        players[playerId] = p
+        let msg = sloppy
+            ? "✂️ 贴纸粘好了——但好像歪了一点露出原字，圆桌小心被人撕穿！"
+            : "✂️ 已将假贴纸严丝合缝贴上照片！快去圆桌带节奏！"
+        return CommandOutcome(accepted: true, message: msg)
+    }
+
+    private func handleInspectEvidence(playerId: String, presentedId: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let inspector = players[playerId], inspector.status == .alive else {
+            return CommandOutcome(accepted: false, message: "只能在圆桌验真伪")
+        }
+        guard let idx = rt.presented.firstIndex(where: { $0.id == presentedId }) else {
+            return CommandOutcome(accepted: false, message: "找不到该证物")
+        }
+        guard rt.presented[idx].canTestBlood && rt.presented[idx].inspectionState == "none" else {
+            return CommandOutcome(accepted: false, message: "这件证物无法再做血迹检测")
+        }
+        let itemId = rt.presented[idx].itemId
+        let accuserId = rt.presented[idx].presenterId
+        let targetId = rt.presented[idx].targetPlayerId
+        let itemName = rt.presented[idx].itemName
+        let isFake = items[itemId]?.hasFakeBlood == true
+
+        rt.inspectionSeq += 1
+        if isFake {
+            rt.presented[idx].inspectionState = "fakeBlood"
+            rt.presented[idx].wasObjected = true
+            rt.suspicionScores[accuserId, default: 0] = min(100, rt.suspicionScores[accuserId, default: 0] + 32)
+            if let tid = targetId {
+                rt.suspicionScores[tid, default: 0] = max(0, rt.suspicionScores[tid, default: 0] - 26)
+            }
+            addStain(.clownNose, to: accuserId)
+            let forgerId = items[itemId]?.forgedByPlayerId ?? accuserId
+            if var f = players[forgerId] {
+                f.stats.forgeryCaughtCount += 1
+                f.score = max(0, f.score - 20)
+                players[forgerId] = f
+            }
+            rt.activeInspection = InspectionReveal(
+                seq: rt.inspectionSeq,
+                presentedId: presentedId,
+                inspectorName: inspector.displayName,
+                itemName: itemName,
+                mode: "bloodTest",
+                result: "fakeBlood",
+                headline: "🧪 试纸变亮粉！竟是舞台假血糖浆！",
+                trueDetail: "检出玉米糖浆与色素",
+                fakeDetail: "甩证人当场社死！",
+                timestamp: matchTime
+            )
+            announce("🧪 惊天反转！\(inspector.displayName) 当庭测出「\(itemName)」竟然是假血糖浆！甩证人社死变小丑！")
+            recordHighlight(kind: "searchFail", actor: inspector.displayName, target: players[accuserId]?.displayName, item: itemName, x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
+        } else {
+            rt.presented[idx].inspectionState = "trueBlood"
+            if let tid = targetId {
+                rt.suspicionScores[tid, default: 0] = min(100, rt.suspicionScores[tid, default: 0] + 22)
+            }
+            rt.activeInspection = InspectionReveal(
+                seq: rt.inspectionSeq,
+                presentedId: presentedId,
+                inspectorName: inspector.displayName,
+                itemName: itemName,
+                mode: "bloodTest",
+                result: "trueBlood",
+                headline: "🩸 试纸转暗红！确凿真血实锤！",
+                trueDetail: "检测到真实人类血红蛋白",
+                fakeDetail: nil,
+                timestamp: matchTime
+            )
+            announce("🩸 试纸变暗红！「\(itemName)」竟是真的凶案血迹！全场倒吸一口冷气！")
+        }
+        roundtable = rt
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleTearPolaroidSticker(playerId: String, presentedId: String) -> CommandOutcome {
+        guard phase == .roundtable, var rt = roundtable, let inspector = players[playerId], inspector.status == .alive else {
+            return CommandOutcome(accepted: false, message: "只能在圆桌撕胶带")
+        }
+        guard let idx = rt.presented.firstIndex(where: { $0.id == presentedId }), rt.presented[idx].isPolaroid else {
+            return CommandOutcome(accepted: false, message: "这不是拍立得照片")
+        }
+        guard rt.presented[idx].canRipSticker && rt.presented[idx].inspectionState == "none" else {
+            return CommandOutcome(accepted: false, message: "贴纸已经撕过了")
+        }
+        let cardId = rt.presented[idx].itemId
+        guard let cardIdx = leverageCards.firstIndex(where: { $0.id == cardId }) else {
+            return CommandOutcome(accepted: false, message: "找不到原始底片")
+        }
+        let card = leverageCards[cardIdx]
+        leverageCards[cardIdx].stickerTorn = true
+        let accuserId = rt.presented[idx].presenterId
+        let targetId = rt.presented[idx].targetPlayerId
+
+        rt.presented[idx].canRipSticker = false
+        rt.presented[idx].displayRoomName = card.roomName
+        rt.presented[idx].displayActLabel = card.looksSuspiciousBecause
+        rt.presented[idx].stickerOffsetX = 0
+        rt.presented[idx].stickerOffsetY = 0
+        rt.presented[idx].stickerRotation = 0
+        rt.inspectionSeq += 1
+
+        if card.isForged {
+            rt.presented[idx].inspectionState = "forgedPhoto"
+            rt.presented[idx].wasObjected = true
+            rt.suspicionScores[accuserId, default: 0] = min(100, rt.suspicionScores[accuserId, default: 0] + 30)
+            if let tid = targetId {
+                rt.suspicionScores[tid, default: 0] = max(0, rt.suspicionScores[tid, default: 0] - 24)
+            }
+            addStain(.clownNose, to: accuserId)
+            if var f = players[accuserId] {
+                f.stats.forgeryCaughtCount += 1
+                f.score = max(0, f.score - 20)
+                players[accuserId] = f
+            }
+            rt.activeInspection = InspectionReveal(
+                seq: rt.inspectionSeq,
+                presentedId: presentedId,
+                inspectorName: inspector.displayName,
+                itemName: "抓拍照片",
+                mode: "stickerRip",
+                result: "forgedPhoto",
+                headline: "❌ 刺啦！撕出真底片，竟是假贴纸 P 图！",
+                trueDetail: "真底片：[\(card.roomName)] \(card.looksSuspiciousBecause)",
+                fakeDetail: "伪造内容：[\(card.fakeRoomName ?? card.roomName)] \(card.fakeActLabel ?? card.looksSuspiciousBecause)",
+                timestamp: matchTime
+            )
+            announce("✂️ 哗啦！\(inspector.displayName) 当庭撕掉假贴纸，暴露了 \(players[accuserId]?.displayName ?? "对方") 竟在用 P 图栽赃！")
+        } else {
+            rt.presented[idx].inspectionState = "realPhoto"
+            if let tid = targetId {
+                rt.suspicionScores[tid, default: 0] = min(100, rt.suspicionScores[tid, default: 0] + 18)
+            }
+            rt.activeInspection = InspectionReveal(
+                seq: rt.inspectionSeq,
+                presentedId: presentedId,
+                inspectorName: inspector.displayName,
+                itemName: "抓拍照片",
+                mode: "stickerRip",
+                result: "realPhoto",
+                headline: "📸 原片无贴纸，确实是真抓拍！",
+                trueDetail: "原片实录：[\(card.roomName)] \(card.looksSuspiciousBecause)",
+                fakeDetail: nil,
+                timestamp: matchTime
+            )
+            announce("📸 原片无造假痕迹！\(card.targetPlayerName) 在圆桌更加百口莫辩！")
+        }
+        roundtable = rt
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleGhostTugDoor(playerId: String, doorId: String, hold: Bool) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], (p.status == .dead || p.status == .jailed) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let dDef = scenario.map.doors.first(where: { $0.id == doorId }) else {
+            return CommandOutcome(accepted: false, message: "门不存在")
+        }
+        if !hold {
+            if doorTugs[doorId]?.ghostId == playerId {
+                doorTugs.removeValue(forKey: doorId)
+                if var ds = doors[doorId] {
+                    ds.isLocked = false
+                    ds.lockExpiresAt = nil
+                    doors[doorId] = ds
+                }
+            }
+            return CommandOutcome(accepted: true)
+        }
+        guard matchTime - p.lastGhostDoorTime >= 4.0 || doorTugs[doorId]?.ghostId == playerId else {
+            return CommandOutcome(accepted: false, message: "拽门冷却中")
+        }
+        if var tug = doorTugs[doorId], tug.ghostId == playerId {
+            tug.gripStrength = min(1.0, tug.gripStrength + 0.25)
+            tug.lastUpdateTime = matchTime
+            doorTugs[doorId] = tug
+        } else {
+            doorTugs[doorId] = DoorTugState(
+                doorId: doorId,
+                ghostId: playerId,
+                ghostName: p.displayName,
+                gripStrength: 0.78,
+                lastUpdateTime: matchTime
+            )
+            p.lastGhostDoorTime = matchTime
+            p.stats.ghostPrankPoints += 6
+            players[playerId] = p
+            announce("🚪 「\(dDef.name)」的门把手突然被一股怪力死死拽住！")
+            emitSoundRipple(x: dDef.x, y: dDef.y, label: "门响!", radius: 170, colorHex: "#FF80AB", duration: 1.8)
+        }
+        if var ds = doors[doorId] {
+            ds.isLocked = true
+            ds.lockExpiresAt = matchTime + 2.6
+            doors[doorId] = ds
+        }
+        return CommandOutcome(accepted: true, message: "👻 正在死拽「\(dDef.name)」！活人撞门才能挣开！")
+    }
+
+    private func handleGhostThrowPaperPlane(playerId: String, angle: Double, power: Double, templateIndex: Int) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], (p.status == .dead || p.status == .jailed) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard matchTime - p.lastGhostPlaneTime >= 10.0 else {
+            return CommandOutcome(accepted: false, message: "折纸飞机冷却中")
+        }
+        let msg = ghostNoteTemplates[abs(templateIndex) % ghostNoteTemplates.count]
+        let clampedPower = clamp(power, min: 0.25, max: 1.0)
+        let speed = 220.0 + clampedPower * 240.0
+        let plane = PaperPlaneEntity(
+            id: UUID().uuidString,
+            senderId: playerId,
+            senderName: "匿名鬼影",
+            x: p.x,
+            y: p.y,
+            vx: cos(angle) * speed,
+            vy: sin(angle) * speed,
+            message: msg,
+            createdAt: matchTime,
+            expiresAt: matchTime + 4.2
+        )
+        paperPlanes.append(plane)
+        p.lastGhostPlaneTime = matchTime
+        p.stats.ghostPrankPoints += 10
+        players[playerId] = p
+        emitSoundRipple(x: p.x, y: p.y, label: "嗖!", radius: 115, colorHex: "#CE93D8", duration: 1.1)
+        return CommandOutcome(accepted: true, message: "✈️ 幽灵纸飞机已甩出！撞到谁就贴谁脸上！")
+    }
+
+    private func handleGhostBooNearest(playerId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], (p.status == .dead || p.status == .jailed) else {
+            return CommandOutcome(accepted: false)
+        }
+        guard matchTime - p.lastGhostScareTime >= 14.0 else {
+            return CommandOutcome(accepted: false, message: "蓄力吓人冷却中")
+        }
+        guard let target = players.values
+            .filter({ $0.status == .alive && hypot($0.x - p.x, $0.y - p.y) <= 145 })
+            .min(by: { hypot($0.x - p.x, $0.y - p.y) < hypot($1.x - p.x, $1.y - p.y) }) else {
+            return CommandOutcome(accepted: false, message: "附近没有活人可以贴脸吓唬")
+        }
+        var t = target
+        t.spookedUntil = matchTime + 2.2
+        players[t.id] = t
+        if var sess = activeTaskSessions[t.id] {
+            sess.isActivelyChanneling = false
+            activeTaskSessions[t.id] = sess
+        }
+        p.lastGhostScareTime = matchTime
+        p.stats.ghostPrankPoints += 22
+        p.stats.hauntsCount += 1
+        players[playerId] = p
+        announce("👻 「哈——！」\(t.displayName) 在角落被冷不丁吓得手一抖！")
+        emitSoundRipple(x: t.x, y: t.y, label: "啊——!", radius: 210, colorHex: "#EA80FC", duration: 2.0)
+        recordHighlight(kind: "ghostHaunt", actor: p.displayName, target: t.displayName, item: "贴脸惊吓", x: t.x, y: t.y)
+        return CommandOutcome(accepted: true, message: "👻 吓到 \(t.displayName) 手滑打断！（恶作剧+22）")
+    }
+
+    private func handlePlaceGhostBet(playerId: String, kind: GhostBetKind) -> CommandOutcome {
+        guard var p = players[playerId], (p.status == .dead || p.status == .jailed) else {
+            return CommandOutcome(accepted: false, message: "只有出局或禁闭玩家才能下幽灵赌注")
+        }
+        p.ghostBet = GhostBet(kind: kind, placedAt: matchTime)
+        players[playerId] = p
+        return CommandOutcome(accepted: true, message: "🔮 已押注「\(kind.title)」，押中结算加40分并解锁预言家称号！")
+    }
+
+    private func handleJailVentPass(playerId: String, itemId: String) -> CommandOutcome {
+        guard phase == .freeRoam, var p = players[playerId], p.status == .jailed else {
+            return CommandOutcome(accepted: false, message: "只有被关禁闭的冤种才能走通风口扔物品")
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false, message: "口袋里没有这件物品")
+        }
+        let ventDestRoomId = scenario.map.fixtures.first(where: { $0.kind == "vent" })?.payload ?? scenario.map.rooms.first?.id ?? p.roomId
+        let spawn = scenario.map.spawnPoints.first(where: { $0.roomId == ventDestRoomId })
+        let targetPos = spawn.map { Point2D(x: $0.x, y: $0.y) } ?? scenario.map.roundtableAnchor
+        item.location = .floor(roomId: ventDestRoomId, x: targetPos.x + Double.random(in: -26...26), y: targetPos.y + Double.random(in: -26...26))
+        items[itemId] = item
+        p.stats.ghostPrankPoints += 12
+        players[playerId] = p
+        let roomName = scenario.map.rooms.first(where: { $0.id == ventDestRoomId })?.name ?? "大厅"
+        announce("🕳 「哐当！」\(roomName) 的通风口突然掉出一件神秘东西……")
+        return CommandOutcome(accepted: true, message: "已从通风口把「\(item.name)」偷偷丢进\(roomName)！")
+    }
+
+    private func advancePaperPlanes(dt: Double) {
+        var remaining: [PaperPlaneEntity] = []
+        for var plane in paperPlanes {
+            if matchTime >= plane.expiresAt { continue }
+            plane.x += plane.vx * dt
+            plane.y += plane.vy * dt
+            if plane.x < 0 || plane.x > scenario.map.worldWidth || plane.y < 0 || plane.y > scenario.map.worldHeight {
+                continue
+            }
+            if let hit = players.values.first(where: { $0.status == .alive && $0.id != plane.senderId && hypot($0.x - plane.x, $0.y - plane.y) <= 28 }) {
+                privateMessages.append(BlackmailNote(
+                    id: UUID().uuidString,
+                    fromPlayerId: plane.senderId,
+                    toPlayerId: hit.id,
+                    message: "✈️ [幽灵纸飞机] \(plane.message)",
+                    timestamp: matchTime
+                ))
+                if var sender = players[plane.senderId] {
+                    sender.stats.ghostPrankPoints += 15
+                    players[plane.senderId] = sender
+                }
+                pushFeed("✈️ 一只不知从哪飞来的纸飞机砸中了 \(hit.displayName)！")
+                continue
+            }
+            remaining.append(plane)
+        }
+        paperPlanes = remaining
+    }
+
+    private func advanceDoorTugs(dt: Double) {
+        for (doorId, var tug) in doorTugs {
+            if matchTime - tug.lastUpdateTime > 1.3 {
+                tug.gripStrength -= dt * 0.65
+            } else {
+                tug.gripStrength = min(1.0, tug.gripStrength + dt * 0.12)
+            }
+            if tug.gripStrength <= 0 {
+                doorTugs.removeValue(forKey: doorId)
+                if var ds = doors[doorId] {
+                    ds.isLocked = false
+                    ds.lockExpiresAt = nil
+                    doors[doorId] = ds
+                }
+            } else {
+                doorTugs[doorId] = tug
+            }
+        }
+    }
+
+    // MARK: - Diegetic Direct-Manipulation Handlers
+
+    private func emitSoundRipple(
+        x: Double,
+        y: Double,
+        label: String,
+        radius: Double = 140,
+        colorHex: String = "#FFD54F",
+        duration: Double = 1.6
+    ) {
+        soundRipples.append(SoundRipple(
+            id: nextRippleID,
+            x: x,
+            y: y,
+            radius: radius,
+            label: label,
+            colorHex: colorHex,
+            createdAt: matchTime,
+            expiresAt: matchTime + duration
+        ))
+        nextRippleID += 1
+        if soundRipples.count > 16 {
+            soundRipples.removeFirst(soundRipples.count - 16)
+        }
+    }
+
+    private func handleDragPlantOrDrop(playerId: String, itemId: String, worldX: Double, worldY: Double) -> CommandOutcome {
+        guard phase == .freeRoam, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard var item = items[itemId], item.location == .player(playerId: playerId) else {
+            return CommandOutcome(accepted: false, message: "口袋里没有这件物品")
+        }
+        // Check if dragged directly onto an alive player within reach!
+        if let target = players.values
+            .filter({ $0.id != playerId && $0.status == .alive && $0.hidingInContainerId == nil })
+            .filter({ hypot($0.x - worldX, $0.y - worldY) <= 58 })
+            .min(by: { hypot($0.x - worldX, $0.y - worldY) < hypot($1.x - worldX, $1.y - worldY) }) {
+            if hypot(actor.x - target.x, actor.y - target.y) <= interactRange + 32 {
+                item.location = .player(playerId: target.id)
+                item.lastTouchedBy = playerId
+                item.tags.insert("planted")
+                items[itemId] = item
+                bumpPlant(playerId)
+                recordHighlight(kind: "plant", actor: actor.displayName, target: "\(target.displayName)的口袋", item: item.name, x: target.x, y: target.y)
+                checkObjectiveCompletion(for: playerId, action: .plantItemElsewhere, itemId: itemId)
+                completeBonusIfMatching(for: playerId, kind: .plantItem)
+                return CommandOutcome(accepted: true, message: "偷偷塞进了 \(target.displayName) 的口袋！")
+            }
+        }
+        // Missed target or dropped on floor -> toss slightly toward cursor & clang loudly!
+        let dx = worldX - actor.x
+        let dy = worldY - actor.y
+        let dist = hypot(dx, dy)
+        let tossDist = min(105.0, dist)
+        let nx = dist > 1 ? dx / dist : 0
+        let ny = dist > 1 ? dy / dist : 0
+        let dropX = clamp(actor.x + nx * tossDist, min: 30, max: scenario.map.worldWidth - 30)
+        let dropY = clamp(actor.y + ny * tossDist, min: 30, max: scenario.map.worldHeight - 30)
+        let dropRoom = findRoom(at: Point2D(x: dropX, y: dropY))?.id ?? actor.roomId
+        item.location = .floor(roomId: dropRoom, x: dropX, y: dropY)
+        item.lastTouchedBy = playerId
+        items[itemId] = item
+        emitSoundRipple(x: dropX, y: dropY, label: "哐当!", radius: 175, colorHex: "#FFAB91", duration: 1.9)
+        return CommandOutcome(accepted: true, message: "手滑了！「\(item.name)」哐当掉在脚边！")
+    }
+
+    private func handleScrubDecal(playerId: String, decalId: Int, amount: Double) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let idx = decals.firstIndex(where: { $0.id == decalId }) else {
+            return CommandOutcome(accepted: false)
+        }
+        let d = decals[idx]
+        guard hypot(p.x - d.x, p.y - d.y) <= interactRange + 26 else {
+            return CommandOutcome(accepted: false, message: "离污渍太远")
+        }
+        let step = clamp(amount, min: 0.06, max: 0.65)
+        decals[idx].opacity -= step
+        if decals[idx].opacity <= 0.14 {
+            decals.remove(at: idx)
+            if var mutP = players[playerId] {
+                mutP.stats.wipesCount += 1
+                mutP.stats.actionsCount += 1
+                players[playerId] = mutP
+            }
+            recordHighlight(kind: "wipe", actor: p.displayName, target: nil, item: nil, x: d.x, y: d.y)
+            checkObjectiveCompletion(for: playerId, action: .wipeAnyDecal)
+            return CommandOutcome(accepted: true, message: "地上的痕迹彻底擦干净了！")
+        }
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleAdvanceTaskProgress(playerId: String, delta: Double, sloppy: Bool) -> CommandOutcome {
+        guard phase == .freeRoam, let p = players[playerId], p.status == .alive, !p.objectiveCompleted else {
+            return CommandOutcome(accepted: false)
+        }
+        guard let g = resolveGuidance(for: playerId) else {
+            return CommandOutcome(accepted: false)
+        }
+        if hypot(g.targetX - p.x, g.targetY - p.y) > interactRange + 36 {
+            return CommandOutcome(accepted: false, message: "离目标太远")
+        }
+        var session = activeTaskSessions[playerId] ?? TaskSession(
+            objectiveId: g.objectiveId,
+            title: g.title,
+            progress: 0,
+            durationSec: 3.5,
+            isActivelyChanneling: true,
+            isPausedByWitness: false,
+            witnessCount: 0,
+            targetX: g.targetX,
+            targetY: g.targetY
+        )
+        let witnesses = witnessingPlayers(for: p)
+        if !witnesses.isEmpty {
+            session.isPausedByWitness = true
+            activeTaskSessions[playerId] = session
+            issueLeverageCardsIfNeeded(for: p, session: session, witnesses: witnesses)
+        }
+        if sloppy {
+            let isBurn = (p.assignedObjective?.kind == .burnItem)
+            emitSoundRipple(
+                x: p.x,
+                y: p.y,
+                label: isBurn ? "黑烟!" : "咔哒!",
+                radius: 195,
+                colorHex: "#FF5252",
+                duration: 2.0
+            )
+            if isBurn {
+                addStain(.sootSmoke, to: playerId)
+            }
+        }
+        session.progress = min(1.0, session.progress + clamp(delta, min: 0.02, max: 1.0))
+        if session.progress >= 1.0 {
+            activeTaskSessions.removeValue(forKey: playerId)
+            executeGuidedTaskCompletion(for: playerId)
+            return CommandOutcome(accepted: true, message: "搞定！秘密任务已完成！")
+        }
+        activeTaskSessions[playerId] = session
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleSnapPhotoAimed(playerId: String, worldX: Double, worldY: Double) -> CommandOutcome {
+        guard phase == .freeRoam, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        if let last = lastPhotoTime[playerId], matchTime - last < 6.0 {
+            return CommandOutcome(accepted: false, message: "胶卷显影中（6秒冷却）")
+        }
+        let actorPos = Point2D(x: actor.x, y: actor.y)
+        let candidate = players.values
+            .filter { $0.id != playerId && $0.status == .alive && $0.hidingInContainerId == nil }
+            .filter { VisibilitySystem.hasLineOfSight(from: actorPos, to: Point2D(x: $0.x, y: $0.y), maxRadius: 340, walls: walls) }
+            .min { hypot($0.x - worldX, $0.y - worldY) < hypot($1.x - worldX, $1.y - worldY) }
+
+        guard let caught = candidate else {
+            lastPhotoTime[playerId] = matchTime - 4.0
+            return CommandOutcome(accepted: false, message: "咔嚓！镜头里空无一人！")
+        }
+        let aimDist = hypot(caught.x - worldX, caught.y - worldY)
+        if aimDist > 96 {
+            lastPhotoTime[playerId] = matchTime - 4.0
+            return CommandOutcome(accepted: false, message: "咔嚓！手抖歪了，没框住目标！")
+        }
+        let blurry = aimDist > 52
+        lastPhotoTime[playerId] = matchTime
+        let roomName = scenario.map.rooms.first(where: { $0.id == caught.roomId })?.name ?? caught.roomId
+        let reason: String
+        if blurry {
+            reason = "拍糊了背影，似乎在「\(roomName)」"
+        } else if activeTaskSessions[caught.id]?.isActivelyChanneling == true || activeTaskSessions[caught.id]?.isPausedByWitness == true {
+            reason = caught.assignedObjective?.looksSuspiciousBecause ?? "正在鬼祟执行秘密操作"
+        } else if !caught.stains.isEmpty {
+            reason = "身上带着「\(caught.stains.map(\.displayName).joined(separator: "·"))」"
+        } else {
+            reason = "半夜在「\(roomName)」独自徘徊"
+        }
+
+        let card = LeverageCard(
+            id: "snap_\(UUID().uuidString.prefix(8))",
+            holderId: playerId,
+            targetPlayerId: caught.id,
+            targetPlayerName: caught.displayName,
+            targetRoleId: caught.roleId,
+            targetStains: Array(caught.stains),
+            objectiveId: "manual_snap_\(seq)",
+            roomName: roomName,
+            taskTitle: blurry ? "糊掉抓拍" : "清晰抓拍",
+            looksSuspiciousBecause: reason,
+            clockTimeText: formatDisplayedClock(),
+            createdAt: matchTime,
+            isBlurry: blurry
+        )
+        leverageCards.append(card)
+        if var mutActor = players[playerId] {
+            mutActor.stats.photosSnapped += 1
+            players[playerId] = mutActor
+        }
+        completeBonusIfMatching(for: playerId, kind: .snapPhoto)
+        recordHighlight(kind: "blackmail", actor: actor.displayName, target: caught.displayName, item: blurry ? "糊掉照片" : "拍立得照片", x: caught.x, y: caught.y)
+        return CommandOutcome(accepted: true, message: blurry ? "📸 咔嚓！拍到了糊掉的背影照！" : "📸 咔嚓！清晰抓拍「\(caught.displayName)」！")
     }
 
     // MARK: - Objective, Events, Replay & Endings
@@ -2552,7 +3324,6 @@ public actor MatchEngine {
     private func concludeMatch(winner: String) {
         let ending = scenario.meta.endings.first(where: { $0.winner == winner }) ?? scenario.meta.endings[0]
         let killerIDs = playerOrder.filter { players[$0]?.isKiller == true }
-        let titles = computeTitles()
 
         let revealedObjs = playerOrder.compactMap { pid -> ObjectiveRevealEntry? in
             guard let p = players[pid], let obj = p.assignedObjective else { return nil }
@@ -2565,7 +3336,25 @@ public actor MatchEngine {
             )
         }
 
-        let policeCharges = computePoliceCharges(winner: winner)
+        let baseCharges = computePoliceCharges(winner: winner)
+        resolveGhostBets(winner: winner, charges: baseCharges)
+        let policeCharges = baseCharges.map { rec -> PoliceChargeRecord in
+            guard players[rec.playerId]?.stats.ghostBetWon == true else { return rec }
+            return PoliceChargeRecord(
+                id: rec.id,
+                playerId: rec.playerId,
+                playerName: rec.playerName,
+                roleName: rec.roleName,
+                isKiller: rec.isKiller,
+                arrested: rec.arrested,
+                verdictTitle: rec.verdictTitle + " · 🔮押中+40",
+                charges: rec.charges,
+                personalScore: rec.personalScore + 40,
+                personalVictory: rec.personalVictory,
+                bonusCompleted: rec.bonusCompleted
+            )
+        }
+        let titles = computeTitles()
 
         lastReplay = ReplayLog(
             matchId: currentMatchId,
@@ -2602,7 +3391,7 @@ public actor MatchEngine {
         }
 
         let dirtyTags: Set<String> = ["bloody", "murderWeapon", "incriminating", "stolenCandidate", "forgery", "powder", "wineStain"]
-        let dirtyStains: Set<VisualStain> = [.bloodSleeve, .sootSmoke, .whitePowder, .wineSplash]
+        let dirtyStains: Set<VisualStain> = [.bloodSleeve, .sootSmoke, .whitePowder, .wineSplash, .syrupHand, .inkSmudge]
 
         return playerOrder.compactMap { pid -> PoliceChargeRecord? in
             guard let p = players[pid] else { return nil }
@@ -2669,6 +3458,12 @@ public actor MatchEngine {
             for card in leverageCards where card.targetPlayerId == pid && card.isPresented && !card.isTorn {
                 charges.append("被当庭曝光：\(card.looksSuspiciousBecause)")
             }
+            // Check forgery charges
+            if p.stats.forgeryCaughtCount > 0 {
+                charges.append("圆桌当庭造假被戳穿（\(p.stats.forgeryCaughtCount)次）")
+            } else if p.stats.forgeriesCount > 0 {
+                charges.append("暗中伪造证物/照片（\(p.stats.forgeriesCount)次）")
+            }
             // Check unfinished secret task
             if !p.objectiveCompleted {
                 let taskName = p.assignedObjective?.title ?? "私密黑料"
@@ -2720,6 +3515,26 @@ public actor MatchEngine {
         }
     }
 
+    private func resolveGhostBets(winner: String, charges: [PoliceChargeRecord]) {
+        let arrestedCount = charges.filter(\.arrested).count
+        for pid in playerOrder {
+            guard var p = players[pid], var bet = p.ghostBet, bet.resolvedWon == nil else { continue }
+            let won: Bool
+            switch bet.kind {
+            case .killerEscapes: won = (winner == "killer")
+            case .killerCaught: won = (winner == "innocents")
+            case .massArrest: won = (arrestedCount >= 4)
+            }
+            bet.resolvedWon = won
+            p.ghostBet = bet
+            if won {
+                p.stats.ghostBetWon = true
+                p.score += 40
+            }
+            players[pid] = p
+        }
+    }
+
     private func computeTitles() -> [TitleAward] {
         var awards: [TitleAward] = []
         var usedPlayers = Set<String>()
@@ -2748,6 +3563,14 @@ public actor MatchEngine {
             case "mostHaunts":
                 winnerId = playerOrder.filter { (players[$0]?.stats.hauntsCount ?? 0) > 0 }
                     .max { (players[$0]?.stats.hauntsCount ?? 0) < (players[$1]?.stats.hauntsCount ?? 0) }
+            case "forgerKing":
+                winnerId = playerOrder.filter { (players[$0]?.stats.forgeriesCount ?? 0) > 0 || (players[$0]?.stats.forgeryCaughtCount ?? 0) > 0 }
+                    .max { ((players[$0]?.stats.forgeriesCount ?? 0) + (players[$0]?.stats.forgeryCaughtCount ?? 0)) < ((players[$1]?.stats.forgeriesCount ?? 0) + (players[$1]?.stats.forgeryCaughtCount ?? 0)) }
+            case "ghostMenace":
+                winnerId = playerOrder.filter { (players[$0]?.stats.ghostPrankPoints ?? 0) >= 20 }
+                    .max { (players[$0]?.stats.ghostPrankPoints ?? 0) < (players[$1]?.stats.ghostPrankPoints ?? 0) }
+            case "midnightOracle":
+                winnerId = playerOrder.first { players[$0]?.stats.ghostBetWon == true }
             default:
                 winnerId = nil
             }

@@ -839,4 +839,359 @@ struct GameCoreTests {
         #expect(loaded == archive)
         #expect(loaded.matches.first?.newspaperPath == "/tmp/test_paper.png")
     }
+
+    @Test("Fake blood smearing leaves syrupHand when overApplied and roundtable blood test exposes clown reversal")
+    func testFakeBloodAndBloodTestReversal() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Forger", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Inspector")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Ensure p1 holds a clean non-weapon item
+        var cleanItem = await engine.rawItems().first {
+            $0.location == .player(playerId: "p1") && !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody")
+        }
+        if cleanItem == nil, let floorClean = await engine.rawItems().first(where: {
+            if case .floor(_, let fx, let fy) = $0.location, !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody") {
+                return fx >= 0 && fy >= 0
+            }
+            return false
+        }), case .floor(_, let fx, let fy) = floorClean.location {
+            await engine.teleportForTesting(playerId: "p1", x: fx, y: fy)
+            _ = await engine.handleCommand(.pickupItem(itemId: floorClean.id), from: "p1")
+            cleanItem = floorClean
+        }
+        guard let item = cleanItem else {
+            #expect(Bool(false), "Expected a clean item for fake blood test")
+            return
+        }
+
+        let smearRes = await engine.handleCommand(.smearFakeBlood(itemId: item.id, overApplied: true), from: "p1")
+        #expect(smearRes.accepted)
+        #expect(await engine.playerState(id: "p1")?.stains.contains(.syrupHand) == true)
+        #expect(await engine.playerState(id: "p1")?.stats.forgeriesCount == 1)
+        let snapWorld = await engine.snapshot(for: "p1")
+        #expect(snapWorld.decals.contains { $0.kind == "fakeBlood" })
+
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        let presRes = await engine.handleCommand(.presentEvidence(itemId: item.id, targetPlayerId: "p2", slogan: "看血！"), from: "p1")
+        #expect(presRes.accepted)
+
+        let rtSnap = await engine.snapshot(for: "p2")
+        guard let ev = rtSnap.roundtable?.presented.first else {
+            #expect(Bool(false), "Expected presented fake-blood evidence")
+            return
+        }
+        #expect(ev.canTestBlood)
+        let testRes = await engine.handleCommand(.inspectEvidence(presentedId: ev.id), from: "p2")
+        #expect(testRes.accepted)
+
+        let afterSnap = await engine.snapshot(for: "p2")
+        #expect(afterSnap.roundtable?.presented.first?.inspectionState == "fakeBlood")
+        #expect(afterSnap.roundtable?.activeInspection?.result == "fakeBlood")
+        #expect(await engine.playerState(id: "p1")?.stains.contains(.clownNose) == true)
+        #expect((await engine.playerState(id: "p1")?.stats.forgeryCaughtCount ?? 0) >= 1)
+    }
+
+    @Test("Equipping fake shoe cover at shoeRack drops deceptive fake footprint decals while walking")
+    func testFakeShoeCoverLeavesFakeFootprints() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Runner", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Other")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        guard let rack = pack.map.fixtures.first(where: { $0.kind == "shoeRack" }) else {
+            #expect(Bool(false), "Expected shoeRack fixture in scenario")
+            return
+        }
+        await engine.teleportForTesting(playerId: "p1", x: rack.x, y: rack.y)
+        let equipRes = await engine.handleCommand(.equipFakeShoeCover(fixtureId: rack.id), from: "p1")
+        #expect(equipRes.accepted)
+        #expect(await engine.playerState(id: "p1")?.fakeFootprintCharge == 5)
+
+        for _ in 0..<24 {
+            _ = await engine.handleCommand(.move(dx: 1, dy: 0), from: "p1")
+        }
+        let snap = await engine.snapshot(for: "p1")
+        #expect(snap.decals.contains { $0.isFakeFootprint })
+    }
+
+    @Test("Tampering a Polaroid with sloppy sticker leaves inkSmudge and roundtable sticker-rip exposes forgery")
+    func testPolaroidTamperAndStickerRip() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Suspect", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Forger")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        await engine.overrideAssignedObjective(
+            for: "p1",
+            objective: SecretObjectiveDef(
+                id: "test_pol_task",
+                title: "拨慢挂钟",
+                description: "测试贴纸伪造",
+                kind: .tamperClock,
+                targetFixtureId: "corridor_clock",
+                rewardPoints: 40,
+                looksSuspiciousBecause: "偷偷拨钟"
+            )
+        )
+        let clock = pack.map.fixtures.first(where: { $0.id == "corridor_clock" })!
+        await engine.teleportForTesting(playerId: "p1", x: clock.x, y: clock.y)
+        await engine.teleportForTesting(playerId: "p2", x: clock.x + 80, y: clock.y)
+        _ = await engine.handleCommand(.startOrResumeTask, from: "p1")
+        for _ in 0..<5 { await engine.tick(dt: 0.05) }
+
+        guard let card = (await engine.snapshot(for: "p2")).leverageCards.first(where: { $0.targetPlayerId == "p1" }) else {
+            #expect(Bool(false), "Expected Polaroid card")
+            return
+        }
+        let tamperRes = await engine.handleCommand(
+            .tamperPolaroid(cardId: card.id, fakeRoomName: "客厅", fakeActLabel: "偷藏真凶器！", offsetX: 18, offsetY: 12, rotation: 15),
+            from: "p2"
+        )
+        #expect(tamperRes.accepted)
+        #expect(await engine.playerState(id: "p2")?.stains.contains(.inkSmudge) == true)
+
+        _ = await engine.handleCommand(.ringBell, from: "p2")
+        let pres = await engine.handleCommand(.presentLeverageCard(cardId: card.id, slogan: "客厅抓拍！"), from: "p2")
+        #expect(pres.accepted)
+
+        guard let ev = (await engine.snapshot(for: "p1")).roundtable?.presented.first else {
+            #expect(Bool(false), "Expected presented Polaroid")
+            return
+        }
+        #expect(ev.isPolaroid)
+        #expect(ev.canRipSticker)
+        #expect(ev.displayRoomName == "客厅")
+
+        let ripRes = await engine.handleCommand(.tearPolaroidSticker(presentedId: ev.id), from: "p1")
+        #expect(ripRes.accepted)
+        let afterSnap = await engine.snapshot(for: "p1")
+        #expect(afterSnap.roundtable?.presented.first?.inspectionState == "forgedPhoto")
+        #expect(afterSnap.roundtable?.activeInspection?.result == "forgedPhoto")
+        #expect(await engine.playerState(id: "p2")?.stains.contains(.clownNose) == true)
+    }
+
+    @Test("Ghost door tug, flying paper plane hit, behind-the-back boo, and ghost bet settlement all resolve properly")
+    func testGhostTugPaperPlaneBooAndBet() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "PlayerA", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "PlayerB")
+        _ = await engine.registerPlayer(id: "p3", displayName: "PlayerC")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        for pid in ["p1", "p2", "p3"] {
+            _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: pid)
+        }
+
+        // Find killer and a victim so victim becomes ghost
+        var killerId = ""
+        var victimId = ""
+        var thirdId = ""
+        for pid in ["p1", "p2", "p3"] {
+            if await engine.playerState(id: pid)?.isKiller == true {
+                killerId = pid
+            } else if victimId.isEmpty {
+                victimId = pid
+            } else {
+                thirdId = pid
+            }
+        }
+        let door = pack.map.doors[0]
+        await engine.teleportForTesting(playerId: killerId, x: door.x - 16, y: door.y)
+        await engine.teleportForTesting(playerId: victimId, x: door.x + 16, y: door.y)
+        await engine.teleportForTesting(playerId: thirdId, x: door.x + 56, y: door.y)
+        _ = await engine.handleCommand(.killPlayer(targetPlayerId: victimId), from: killerId)
+        #expect(await engine.playerState(id: victimId)?.status == .dead)
+
+        // 1. Ghost tug door -> door locked in doorTugs, then living bumping breaks grip or release clears it
+        let tugRes = await engine.handleCommand(.ghostTugDoor(doorId: door.id, hold: true), from: victimId)
+        #expect(tugRes.accepted)
+        #expect((await engine.snapshot(for: killerId)).doorTugs.contains { $0.doorId == door.id })
+        _ = await engine.handleCommand(.ghostTugDoor(doorId: door.id, hold: false), from: victimId)
+        #expect((await engine.snapshot(for: killerId)).doorTugs.isEmpty)
+
+        // 2. Ghost throws paper plane directly toward thirdId -> delivers anonymous note & awards +15 prank pts
+        let pPos = (await engine.playerState(id: victimId))!
+        let tPos = (await engine.playerState(id: thirdId))!
+        let angle = atan2(tPos.y - pPos.y, tPos.x - pPos.x)
+        let planeRes = await engine.handleCommand(.ghostThrowPaperPlane(angle: angle, power: 0.9, templateIndex: 0), from: victimId)
+        #expect(planeRes.accepted)
+        for _ in 0..<15 { await engine.tick(dt: 0.05) }
+        #expect((await engine.snapshot(for: thirdId)).privateMessages.contains { $0.message.contains("幽灵纸飞机") })
+
+        // 3. Ghost boo nearest -> spooks thirdId. Move the killer out of scare range first.
+        await engine.teleportForTesting(playerId: killerId, x: 1272, y: 228)
+        let booRes = await engine.handleCommand(.ghostBooNearest, from: victimId)
+        #expect(booRes.accepted)
+        #expect((await engine.snapshot(for: thirdId)).players.first(where: { $0.id == thirdId })?.isSpooked == true)
+
+        // 4. Ghost bet placement accepted
+        let betRes = await engine.handleCommand(.placeGhostBet(kind: .killerCaught), from: victimId)
+        #expect(betRes.accepted)
+        #expect(await engine.playerState(id: victimId)?.ghostBet?.kind == .killerCaught)
+    }
+
+    @Test("Drag plant hits nearby player atomically and missing tosses item to floor with clang sound ripple")
+    func testDragPlantOrDropHitAndSlipRipple() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Planter", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Target")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        let anchor = pack.map.roundtableAnchor
+        await engine.teleportForTesting(playerId: "p1", x: anchor.x, y: anchor.y)
+        await engine.teleportForTesting(playerId: "p2", x: anchor.x + 48, y: anchor.y)
+
+        let p1Items = await engine.rawItems().filter { $0.location == .player(playerId: "p1") }
+        guard let hitItem = p1Items.first else {
+            #expect(Bool(false), "Expected p1 to hold a starting item")
+            return
+        }
+
+        // Hit directly on p2 -> planted into p2's pocket!
+        let hitRes = await engine.handleCommand(.dragPlantOrDrop(itemId: hitItem.id, worldX: anchor.x + 48, worldY: anchor.y), from: "p1")
+        #expect(hitRes.accepted)
+        let afterHit = await engine.rawItems().first { $0.id == hitItem.id }
+        #expect(afterHit?.location == .player(playerId: "p2"))
+        #expect(afterHit?.tags.contains("planted") == true)
+
+        // Ensure p2 holds item to test miss toss -> emits clang SoundRipple!
+        let missRes = await engine.handleCommand(.dragPlantOrDrop(itemId: hitItem.id, worldX: anchor.x + 150, worldY: anchor.y + 80), from: "p2")
+        #expect(missRes.accepted)
+        let afterMiss = await engine.rawItems().first { $0.id == hitItem.id }
+        if case .floor = afterMiss?.location {
+            #expect(Bool(true))
+        } else {
+            #expect(Bool(false), "Expected missed drag to toss item to floor")
+        }
+        let snap = await engine.snapshot(for: "p1")
+        #expect(snap.soundRipples.contains { $0.label == "哐当!" })
+    }
+
+    @Test("Scrubbing a floor decal fades opacity gradually and removes it once scrubbed past threshold")
+    func testScrubDecalGradualFadeAndRemove() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Cleaner", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Other")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Pick up or use a clean item to smear fake blood so a floor decal exists right at p1
+        let cleanItem = await engine.rawItems().first {
+            $0.location == .player(playerId: "p1") && !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody")
+        }
+        guard let item = cleanItem else {
+            #expect(Bool(false), "Expected clean item to spawn decal")
+            return
+        }
+        _ = await engine.handleCommand(.smearFakeBlood(itemId: item.id, overApplied: true), from: "p1")
+        guard let decal = (await engine.snapshot(for: "p1")).decals.first(where: { $0.kind == "fakeBlood" }) else {
+            #expect(Bool(false), "Expected fakeBlood decal after over-applied smear")
+            return
+        }
+        let initialOpacity = decal.opacity
+
+        // Light scrub -> still exists with lower opacity
+        let lightRes = await engine.handleCommand(.scrubDecal(decalId: decal.id, amount: 0.30), from: "p1")
+        #expect(lightRes.accepted)
+        let afterLight = (await engine.snapshot(for: "p1")).decals.first { $0.id == decal.id }
+        #expect(afterLight != nil)
+        #expect((afterLight?.opacity ?? 1.0) < initialOpacity)
+
+        // Heavy scrubs -> completely removed and wipesCount incremented
+        _ = await engine.handleCommand(.scrubDecal(decalId: decal.id, amount: 0.65), from: "p1")
+        _ = await engine.handleCommand(.scrubDecal(decalId: decal.id, amount: 0.65), from: "p1")
+        let afterClean = (await engine.snapshot(for: "p1")).decals.first { $0.id == decal.id }
+        #expect(afterClean == nil)
+        #expect((await engine.playerState(id: "p1")?.stats.wipesCount ?? 0) >= 1)
+    }
+
+    @Test("Advancing task mini-game progress emits noise ripple when sloppy and completes objective at 100%")
+    func testAdvanceTaskProgressAndSloppyRipple() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Tinkerer", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "FarAway")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        await engine.overrideAssignedObjective(
+            for: "p1",
+            objective: SecretObjectiveDef(
+                id: "test_minigame_clock",
+                title: "拨慢挂钟",
+                description: "测试迷你小游戏进度",
+                kind: .tamperClock,
+                targetFixtureId: "corridor_clock",
+                rewardPoints: 45,
+                looksSuspiciousBecause: "偷偷拨钟"
+            )
+        )
+        let clock = pack.map.fixtures.first(where: { $0.id == "corridor_clock" })!
+        await engine.teleportForTesting(playerId: "p1", x: clock.x, y: clock.y)
+        await engine.teleportForTesting(playerId: "p2", x: 1300, y: 800)
+
+        let step1 = await engine.handleCommand(.advanceTaskProgress(delta: 0.45, sloppy: true), from: "p1")
+        #expect(step1.accepted)
+        let snapMid = await engine.snapshot(for: "p1")
+        #expect((snapMid.activeTaskProgress?.progress ?? 0) >= 0.44)
+        #expect(snapMid.soundRipples.contains { $0.label == "咔哒!" })
+
+        let step2 = await engine.handleCommand(.advanceTaskProgress(delta: 0.60, sloppy: false), from: "p1")
+        #expect(step2.accepted)
+        #expect(await engine.playerState(id: "p1")?.objectiveCompleted == true)
+    }
+
+    @Test("Aimed viewfinder camera shot distinguishes crisp hit, blurry grazing hit, and missed shot")
+    func testSnapPhotoAimedCrispBlurryMiss() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Shooter", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Subject")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        let anchor = pack.map.roundtableAnchor
+        await engine.teleportForTesting(playerId: "p1", x: anchor.x, y: anchor.y)
+        await engine.teleportForTesting(playerId: "p2", x: anchor.x + 120, y: anchor.y)
+
+        // 1. Far miss (> 96px) -> rejected
+        let missRes = await engine.handleCommand(.snapPhotoAimed(worldX: anchor.x + 280, worldY: anchor.y), from: "p1")
+        #expect(!missRes.accepted)
+
+        // Advance past short miss cooldown (2s effective)
+        for _ in 0..<50 { await engine.tick(dt: 0.05) }
+
+        // 2. Grazing shot (52 < dist <= 96) -> blurry Polaroid!
+        let blurryRes = await engine.handleCommand(.snapPhotoAimed(worldX: anchor.x + 190, worldY: anchor.y), from: "p1")
+        #expect(blurryRes.accepted)
+        let blurryCard = (await engine.snapshot(for: "p1")).leverageCards.last
+        #expect(blurryCard?.isBlurry == true)
+
+        // Advance past full 6s camera cooldown
+        for _ in 0..<130 { await engine.tick(dt: 0.05) }
+
+        // 3. Dead-center shot (<= 52px) -> crisp Polaroid!
+        let crispRes = await engine.handleCommand(.snapPhotoAimed(worldX: anchor.x + 126, worldY: anchor.y), from: "p1")
+        #expect(crispRes.accepted)
+        let crispCard = (await engine.snapshot(for: "p1")).leverageCards.last
+        #expect(crispCard?.isBlurry == false)
+    }
 }

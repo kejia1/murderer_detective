@@ -15,10 +15,18 @@ public final class WorldScene: SKScene {
     private let actorLayer = SKNode()
     private let fogLayer = SKNode()
     private let silhouetteLayer = SKNode()
+    private let paperPlaneLayer = SKNode()
+    private let rippleLayer = SKNode()
+    private let allyLineNode = SKShapeNode()
+    private let slingshotLineNode = SKShapeNode()
+    private let viewfinderNode = SKNode()
     private let guidanceLayer = SKNode()
     private let worldCamera = SKCameraNode()
 
     private var doorNodes: [String: SKSpriteNode] = [:]
+    private var doorTugBars: [String: SKNode] = [:]
+    private var planeNodes: [String: SKNode] = [:]
+    private var rippleNodes: [Int: SKNode] = [:]
     private var actorNodes: [String: SKNode] = [:]
     private var itemNodes: [String: SKSpriteNode] = [:]
     private var renderedDecalIDs: Set<Int> = []
@@ -53,12 +61,33 @@ public final class WorldScene: SKScene {
     private var wasObjectiveDone = false
     private var prevLeverageCount = 0
     private var prevTaskProgress: Double = 0
+    private var wasSpooked = false
     private let cameraFlashOverlay = SKSpriteNode(color: .white, size: CGSize(width: 2400, height: 1800))
 
     public var onSnapPhoto: (() -> Void)?
+    public var onSnapPhotoAimed: ((Double, Double) -> Void)?
+    public var onScrubDecal: ((Int, Double) -> Void)?
+    public var onGhostSlingshot: ((Double, Double) -> Void)?
+    public var onGhostDoorTug: ((String, Bool) -> Void)?
     public var onConfrontDemand: (() -> Void)?
     public var onConfrontForgive: (() -> Void)?
     public var onProposePact: (() -> Void)?
+    public var onFakeShoeCover: (() -> Void)?
+    public var onGhostBoo: (() -> Void)?
+    public var onViewfinderChanged: ((Bool) -> Void)?
+
+    // Direct mouse interaction state
+    public var isViewfinderActive: Bool = false {
+        didSet {
+            viewfinderNode.isHidden = !isViewfinderActive
+            onViewfinderChanged?(isViewfinderActive)
+        }
+    }
+    private var isPullingSlingshot: Bool = false
+    private var tuggingDoorId: String? = nil
+    private var lastScrubTime: TimeInterval = 0
+    private var lastMouseWorld: CGPoint = .zero
+    private var scrubLastPoint: CGPoint? = nil
 
     // Input state
     private var pressedKeys: Set<UInt16> = []
@@ -109,6 +138,20 @@ public final class WorldScene: SKScene {
         addChild(actorLayer)
         addChild(fogLayer)
         addChild(silhouetteLayer)
+        paperPlaneLayer.zPosition = 66
+        addChild(paperPlaneLayer)
+        rippleLayer.zPosition = 65
+        addChild(rippleLayer)
+        allyLineNode.strokeColor = PixelArtFactory.color(hex: "#69F0AE", alpha: 0.45)
+        allyLineNode.lineWidth = 1.6
+        allyLineNode.zPosition = 64
+        addChild(allyLineNode)
+        slingshotLineNode.strokeColor = PixelArtFactory.color(hex: "#EA80FC", alpha: 0.92)
+        slingshotLineNode.lineWidth = 2.6
+        slingshotLineNode.zPosition = 76
+        slingshotLineNode.isHidden = true
+        addChild(slingshotLineNode)
+        buildViewfinderNode()
         addChild(guidanceLayer)
         addChild(worldCamera)
         self.camera = worldCamera
@@ -331,17 +374,133 @@ public final class WorldScene: SKScene {
         }
         prevTaskProgress = curProg
 
+        let isNowSpooked = snapshot.players.first(where: { $0.id == localPlayerId })?.isSpooked ?? false
+        if isNowSpooked && !wasSpooked && latestSnapshot != nil {
+            SoundManager.shared.play(.ghostBoo, volume: 0.92)
+            worldCamera.run(.sequence([
+                .moveBy(x: 10, y: 6, duration: 0.04),
+                .moveBy(x: -20, y: -12, duration: 0.04),
+                .moveBy(x: 16, y: 10, duration: 0.04),
+                .moveBy(x: -6, y: -4, duration: 0.04)
+            ]))
+        }
+        wasSpooked = isNowSpooked
+
         self.latestSnapshot = snapshot
         self.localPlayerId = localPlayerId
         self.speakingPlayerIds = speakingPlayerIds
         syncDoors(snapshot.doors)
+        syncDoorTugs(snapshot.doorTugs)
         syncDecals(snapshot.decals)
         syncItems(snapshot.items)
         syncActors(snapshot.players, isBlackout: snapshot.isBlackout)
+        syncPaperPlanes(snapshot.paperPlanes)
+        syncSoundRipples(snapshot.soundRipples, matchTime: snapshot.matchTime)
+        syncAllyBloodline(snapshot: snapshot)
         syncSilhouettes(snapshot.silhouettes, isFlash: snapshot.isLightningFlash)
         updateFog(snapshot: snapshot)
         updatePrivateGuidanceAndPrompt(snapshot: snapshot)
         updateMiniMap(snapshot: snapshot)
+    }
+
+    public func convertSwiftUILocationToWorld(_ point: CGPoint, viewSize: CGSize) -> Point2D {
+        let dx = Double(point.x - viewSize.width * 0.5) * Double(worldCamera.xScale)
+        let dy = Double((viewSize.height * 0.5) - point.y) * Double(worldCamera.yScale)
+        return Point2D(x: Double(worldCamera.position.x) + dx, y: Double(worldCamera.position.y) + dy)
+    }
+
+    private func buildViewfinderNode() {
+        viewfinderNode.removeAllChildren()
+        viewfinderNode.zPosition = 85
+        let half: CGFloat = 46
+        let arm: CGFloat = 14
+        let path = CGMutablePath()
+        // 4 crisp retro pixel L-brackets
+        path.move(to: CGPoint(x: -half, y: half - arm)); path.addLine(to: CGPoint(x: -half, y: half)); path.addLine(to: CGPoint(x: -half + arm, y: half))
+        path.move(to: CGPoint(x: half - arm, y: half)); path.addLine(to: CGPoint(x: half, y: half)); path.addLine(to: CGPoint(x: half, y: half - arm))
+        path.move(to: CGPoint(x: -half, y: -half + arm)); path.addLine(to: CGPoint(x: -half, y: -half)); path.addLine(to: CGPoint(x: -half + arm, y: -half))
+        path.move(to: CGPoint(x: half - arm, y: -half)); path.addLine(to: CGPoint(x: half, y: -half)); path.addLine(to: CGPoint(x: half, y: -half + arm))
+        let brackets = SKShapeNode(path: path)
+        brackets.strokeColor = PixelArtFactory.color(hex: "#FFD54F")
+        brackets.lineWidth = 2.5
+        viewfinderNode.addChild(brackets)
+
+        let cross = SKShapeNode(circleOfRadius: 4)
+        cross.strokeColor = PixelArtFactory.color(hex: "#FF5252")
+        cross.fillColor = .clear
+        cross.lineWidth = 1.5
+        viewfinderNode.addChild(cross)
+
+        let rec = SKLabelNode(text: "REC ● 点击抓拍")
+        rec.fontName = "Menlo-Bold"
+        rec.fontSize = 9
+        rec.fontColor = PixelArtFactory.color(hex: "#FF8A80")
+        rec.position = CGPoint(x: 0, y: half + 6)
+        viewfinderNode.addChild(rec)
+        viewfinderNode.isHidden = true
+        addChild(viewfinderNode)
+    }
+
+    private func syncSoundRipples(_ ripples: [SoundRipple], matchTime: Double) {
+        let activeIDs = Set(ripples.map(\.id))
+        for (id, node) in rippleNodes where !activeIDs.contains(id) {
+            node.removeFromParent()
+            rippleNodes.removeValue(forKey: id)
+        }
+        for r in ripples {
+            let duration = max(0.2, r.expiresAt - r.createdAt)
+            let progress = max(0.0, min(1.0, (matchTime - r.createdAt) / duration))
+            let node: SKNode
+            if let existing = rippleNodes[r.id] {
+                node = existing
+            } else {
+                node = SKNode()
+                node.position = CGPoint(x: r.x, y: r.y)
+                let ring = SKShapeNode(circleOfRadius: CGFloat(r.radius))
+                ring.name = "ring"
+                ring.strokeColor = PixelArtFactory.color(hex: r.colorHex, alpha: 0.9)
+                ring.fillColor = .clear
+                ring.lineWidth = 2.4
+                node.addChild(ring)
+
+                let lbl = SKLabelNode(text: r.label)
+                lbl.fontName = "Menlo-Bold"
+                lbl.fontSize = 11
+                lbl.fontColor = PixelArtFactory.color(hex: r.colorHex)
+                lbl.position = CGPoint(x: 0, y: 12)
+                node.addChild(lbl)
+                rippleLayer.addChild(node)
+                rippleNodes[r.id] = node
+            }
+            if let ring = node.childNode(withName: "ring") as? SKShapeNode {
+                ring.setScale(CGFloat(0.18 + progress * 0.82))
+                ring.alpha = CGFloat(max(0.0, 1.0 - progress))
+            }
+            node.alpha = CGFloat(max(0.0, 1.0 - progress * 0.88))
+        }
+    }
+
+    private func syncAllyBloodline(snapshot: GameSnapshot) {
+        guard snapshot.phase == .freeRoam,
+              let me = snapshot.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else {
+            allyLineNode.isHidden = true
+            return
+        }
+        let activeAllyIds = Set(snapshot.secretPacts.filter { $0.status == "active" }.compactMap { pact -> String? in
+            if pact.proposerId == me.id { return pact.targetId }
+            if pact.targetId == me.id { return pact.proposerId }
+            return nil
+        })
+        guard let ally = snapshot.players.first(where: { activeAllyIds.contains($0.id) && $0.status == .alive && $0.x >= 0 }) else {
+            allyLineNode.isHidden = true
+            return
+        }
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: me.x, y: me.y))
+        path.addLine(to: CGPoint(x: ally.x, y: ally.y))
+        allyLineNode.path = path.copy(dashingWithPhase: CGFloat(snapshot.matchTime * 22), lengths: [6, 6])
+        allyLineNode.isHidden = false
     }
 
     private func updateMiniMap(snapshot: GameSnapshot) {
@@ -542,6 +701,8 @@ public final class WorldScene: SKScene {
         } else if let d = scenario.map.doors.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
             let locked = snapshot.doors.first(where: { $0.id == d.id })?.isLocked ?? false
             promptText = locked ? "[L] 解锁\(d.name)" : "[L] 反锁\(d.name)"
+        } else if let sr = scenario.map.fixtures.first(where: { $0.kind == "shoeRack" && hypot($0.x - me.x, $0.y - me.y) <= 88 }) {
+            promptText = "[V] 套假鞋套（\(sr.name)·5步假脚印）"
         }
 
         if let text = promptText {
@@ -730,13 +891,87 @@ public final class WorldScene: SKScene {
         }
     }
 
+    private func syncDoorTugs(_ tugs: [DoorTugState]) {
+        let activeIDs = Set(tugs.map(\.doorId))
+        for (id, bar) in doorTugBars where !activeIDs.contains(id) {
+            bar.removeFromParent()
+            doorTugBars.removeValue(forKey: id)
+        }
+        for tug in tugs {
+            guard let doorNode = doorNodes[tug.doorId] else { continue }
+            let bar: SKNode
+            if let existing = doorTugBars[tug.doorId] {
+                bar = existing
+            } else {
+                bar = SKNode()
+                bar.zPosition = 68
+                let bg = SKSpriteNode(color: NSColor(calibratedWhite: 0.08, alpha: 0.92), size: CGSize(width: 44, height: 8))
+                bar.addChild(bg)
+                let fill = SKSpriteNode(color: PixelArtFactory.color(hex: "#FF5C8D"), size: CGSize(width: 40, height: 4))
+                fill.name = "fill"
+                fill.anchorPoint = CGPoint(x: 0, y: 0.5)
+                fill.position = CGPoint(x: -20, y: 0)
+                bar.addChild(fill)
+                let icon = SKLabelNode(text: "👻死拉!")
+                icon.fontName = "Menlo-Bold"
+                icon.fontSize = 8
+                icon.fontColor = PixelArtFactory.color(hex: "#FF80AB")
+                icon.position = CGPoint(x: 0, y: 8)
+                bar.addChild(icon)
+                paperPlaneLayer.addChild(bar)
+                doorTugBars[tug.doorId] = bar
+            }
+            let jitter = CGFloat(sin(CACurrentMediaTime() * 48) * 3.0)
+            bar.position = CGPoint(x: doorNode.position.x + jitter, y: doorNode.position.y + 18)
+            if let fill = bar.childNode(withName: "fill") as? SKSpriteNode {
+                fill.size = CGSize(width: max(2, 40 * CGFloat(max(0, min(1, tug.gripStrength)))), height: 4)
+            }
+        }
+    }
+
+    private func syncPaperPlanes(_ planes: [PaperPlaneEntity]) {
+        let activeIDs = Set(planes.map(\.id))
+        for (id, node) in planeNodes where !activeIDs.contains(id) {
+            node.removeFromParent()
+            planeNodes.removeValue(forKey: id)
+        }
+        for plane in planes {
+            let node: SKNode
+            if let existing = planeNodes[plane.id] {
+                node = existing
+            } else {
+                node = SKNode()
+                let path = CGMutablePath()
+                path.move(to: CGPoint(x: 11, y: 0))
+                path.addLine(to: CGPoint(x: -8, y: 6))
+                path.addLine(to: CGPoint(x: -4, y: 0))
+                path.addLine(to: CGPoint(x: -8, y: -6))
+                path.closeSubpath()
+                let wing = SKShapeNode(path: path)
+                wing.fillColor = PixelArtFactory.color(hex: "#FFF8E1")
+                wing.strokeColor = PixelArtFactory.color(hex: "#FF80AB")
+                wing.lineWidth = 1.6
+                node.addChild(wing)
+                node.zPosition = 67
+                paperPlaneLayer.addChild(node)
+                planeNodes[plane.id] = node
+            }
+            node.position = CGPoint(x: plane.x, y: plane.y)
+            node.zRotation = CGFloat(atan2(plane.vy, plane.vx))
+        }
+    }
+
     private func syncDecals(_ decals: [DecalRecord]) {
         let currentIDs = Set(decals.map(\.id))
-        // Remove wiped decals
+        // Remove wiped decals & update opacity in real time for scrubbing!
         decalLayer.children.forEach { child in
-            if let name = child.name, let id = Int(name), !currentIDs.contains(id) {
-                child.removeFromParent()
-                renderedDecalIDs.remove(id)
+            if let name = child.name, let id = Int(name) {
+                if let match = decals.first(where: { $0.id == id }) {
+                    child.alpha = CGFloat(max(0.08, min(1.0, match.opacity)))
+                } else if !currentIDs.contains(id) {
+                    child.removeFromParent()
+                    renderedDecalIDs.remove(id)
+                }
             }
         }
         for d in decals where !renderedDecalIDs.contains(d.id) {
@@ -763,6 +998,13 @@ public final class WorldScene: SKScene {
                 case .none: sz = CGSize(width: 5, height: 5)
                 }
                 let n = SKSpriteNode(color: PixelArtFactory.color(hex: d.colorHex, alpha: CGFloat(d.opacity)), size: sz)
+                if d.isFakeFootprint {
+                    let ring = SKShapeNode(rectOf: CGSize(width: sz.width + 3, height: sz.height + 3), cornerRadius: 1.5)
+                    ring.strokeColor = PixelArtFactory.color(hex: "#FF5C8D", alpha: 0.8)
+                    ring.fillColor = .clear
+                    ring.lineWidth = 1.0
+                    n.addChild(ring)
+                }
                 n.zRotation = CGFloat(d.angle)
                 node = n
             }
@@ -1005,7 +1247,7 @@ public final class WorldScene: SKScene {
 
     // MARK: - Keyboard Handling (Local Event Monitor + ↑↓←→ / WASD — immune to SwiftUI focus loss!)
 
-    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35]
+    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35, 9, 11]
 
     private func spawnTaskSparks(at point: CGPoint) {
         for _ in 0..<5 {
@@ -1042,6 +1284,8 @@ public final class WorldScene: SKScene {
         case 15: return "R"
         case 46: return "M"
         case 53: return "Esc"
+        case 9: return "V"
+        case 11: return "B"
         default: return "\(code)"
         }
     }
@@ -1082,20 +1326,160 @@ public final class WorldScene: SKScene {
             onRingBell?()
         case 46: // M: toggle voice chat microphone
             onToggleMic?()
-        case 8: // C: snap Polaroid photo!
-            onSnapPhoto?()
+        case 8: // C: toggle camera viewfinder mode!
+            if latestSnapshot?.players.first(where: { $0.id == localPlayerId })?.status == .alive {
+                isViewfinderActive.toggle()
+            } else {
+                onSnapPhoto?()
+            }
         case 18: // 1: instant confront demand with Polaroid
             onConfrontDemand?()
         case 19: // 2: tear Polaroid & forgive
             onConfrontForgive?()
         case 20, 35: // 3 / P: propose plastic alliance pact
             onProposePact?()
-        case 53: // Esc: cancel channeling task (save progress)
-            onCancelTask?()
+        case 9: // V: equip fake shoe cover near shoeRack
+            onFakeShoeCover?()
+        case 11: // B: ghost behind-the-back boo scare
+            onGhostBoo?()
+        case 53: // Esc: cancel viewfinder or channeling task
+            if isViewfinderActive {
+                isViewfinderActive = false
+            } else {
+                onCancelTask?()
+            }
         default:
             break
         }
         return true
+    }
+
+    // MARK: - Direct Mouse Controls (Viewfinder, Scrubbing Blood, Ghost Slingshot & Door Tug)
+
+    public override func mouseMoved(with event: NSEvent) {
+        let pt = event.location(in: self)
+        lastMouseWorld = pt
+        if isViewfinderActive {
+            viewfinderNode.position = pt
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }) else { return }
+        let pt = event.location(in: self)
+        lastMouseWorld = pt
+
+        // 1. Viewfinder shutter click!
+        if isViewfinderActive && me.status == .alive {
+            cameraFlashOverlay.alpha = 0.85
+            cameraFlashOverlay.run(.fadeOut(withDuration: 0.22))
+            SoundManager.shared.play(.shutterLeverage, volume: 0.85)
+            isViewfinderActive = false
+            onSnapPhotoAimed?(Double(pt.x), Double(pt.y))
+            return
+        }
+
+        // 2. Dead/Jailed: click directly on any door to grab & tug it, or drag anywhere to slingshot a paper plane!
+        if me.status != .alive {
+            if let door = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 50 }) {
+                tuggingDoorId = door.id
+                SoundManager.shared.play(.doorRattle, volume: 0.85)
+                onGhostDoorTug?(door.id, true)
+                return
+            }
+            isPullingSlingshot = true
+            updateSlingshotPreview(from: CGPoint(x: me.x, y: me.y), dragPoint: pt)
+            return
+        }
+
+        // 3. Alive: start rag-scrubbing a floor decal directly under the cursor!
+        scrubLastPoint = pt
+        tryScrubDecal(at: pt, me: me, snap: snap, force: true)
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }) else { return }
+        let pt = event.location(in: self)
+        lastMouseWorld = pt
+
+        if isViewfinderActive {
+            viewfinderNode.position = pt
+            return
+        }
+        if me.status != .alive {
+            if isPullingSlingshot {
+                updateSlingshotPreview(from: CGPoint(x: me.x, y: me.y), dragPoint: pt)
+            }
+            return
+        }
+        if let prev = scrubLastPoint, hypot(pt.x - prev.x, pt.y - prev.y) >= 8 {
+            scrubLastPoint = pt
+            tryScrubDecal(at: pt, me: me, snap: snap, force: false)
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let pt = event.location(in: self)
+        if let doorId = tuggingDoorId {
+            tuggingDoorId = nil
+            onGhostDoorTug?(doorId, false)
+            return
+        }
+        if isPullingSlingshot {
+            isPullingSlingshot = false
+            slingshotLineNode.isHidden = true
+            guard let me = latestSnapshot?.players.first(where: { $0.id == localPlayerId }) else { return }
+            let dx = me.x - Double(pt.x)
+            let dy = me.y - Double(pt.y)
+            let pullDist = hypot(dx, dy)
+            if pullDist >= 18 {
+                let angle = atan2(dy, dx)
+                let power = min(1.0, max(0.35, pullDist / 140.0))
+                SoundManager.shared.play(.paperWhoosh, volume: 0.85)
+                onGhostSlingshot?(angle, power)
+            }
+            return
+        }
+        scrubLastPoint = nil
+    }
+
+    private func updateSlingshotPreview(from origin: CGPoint, dragPoint: CGPoint) {
+        let dx = origin.x - dragPoint.x
+        let dy = origin.y - dragPoint.y
+        let pullDist = min(140.0, hypot(dx, dy))
+        let angle = atan2(dy, dx)
+        let launchEnd = CGPoint(x: origin.x + cos(angle) * (pullDist * 1.35 + 24), y: origin.y + sin(angle) * (pullDist * 1.35 + 24))
+        let path = CGMutablePath()
+        path.move(to: dragPoint)
+        path.addLine(to: origin)
+        path.addLine(to: launchEnd)
+        slingshotLineNode.path = path.copy(dashingWithPhase: 0, lengths: [6, 5])
+        slingshotLineNode.isHidden = false
+    }
+
+    private func tryScrubDecal(at pt: CGPoint, me: PlayerView, snap: GameSnapshot, force: Bool) {
+        let now = CACurrentMediaTime()
+        guard force || (now - lastScrubTime >= 0.14) else { return }
+        guard let decal = snap.decals.first(where: {
+            hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 34 && hypot($0.x - me.x, $0.y - me.y) <= 105
+        }) else { return }
+        lastScrubTime = now
+        onScrubDecal?(decal.id, 0.24)
+        // Soap/rag puff feedback right under the cursor!
+        for _ in 0..<3 {
+            let puff = SKShapeNode(circleOfRadius: CGFloat.random(in: 2.5...5.0))
+            puff.fillColor = NSColor(calibratedWhite: 0.96, alpha: 0.78)
+            puff.strokeColor = .clear
+            puff.position = CGPoint(x: pt.x + CGFloat.random(in: -8...8), y: pt.y + CGFloat.random(in: -8...8))
+            puff.zPosition = 77
+            rippleLayer.addChild(puff)
+            puff.run(.sequence([
+                .group([.scale(to: 1.8, duration: 0.25), .fadeOut(withDuration: 0.25)]),
+                .removeFromParent()
+            ]))
+        }
     }
 
     @discardableResult

@@ -18,6 +18,8 @@ public struct EvidenceItem: Codable, Sendable, Identifiable, Equatable {
     public var lastTouchedBy: String?
     public var colorHex: String
     public var isEvidenceRevealed: Bool
+    public var hasFakeBlood: Bool
+    public var forgedByPlayerId: String?
 
     public init(
         id: String,
@@ -29,7 +31,9 @@ public struct EvidenceItem: Codable, Sendable, Identifiable, Equatable {
         trueOwnerId: String?,
         lastTouchedBy: String? = nil,
         colorHex: String,
-        isEvidenceRevealed: Bool = false
+        isEvidenceRevealed: Bool = false,
+        hasFakeBlood: Bool = false,
+        forgedByPlayerId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -41,6 +45,8 @@ public struct EvidenceItem: Codable, Sendable, Identifiable, Equatable {
         self.lastTouchedBy = lastTouchedBy
         self.colorHex = colorHex
         self.isEvidenceRevealed = isEvidenceRevealed
+        self.hasFakeBlood = hasFakeBlood
+        self.forgedByPlayerId = forgedByPlayerId
     }
 }
 
@@ -54,6 +60,7 @@ public struct DecalRecord: Codable, Sendable, Identifiable, Equatable {
     public var kind: String // "bloodPool", "footprint", "powder", "wine", "fakeBlood"
     public var opacity: Double
     public var createdAt: Double
+    public var isFakeFootprint: Bool
 
     public init(
         id: Int,
@@ -64,7 +71,8 @@ public struct DecalRecord: Codable, Sendable, Identifiable, Equatable {
         shoeType: ShoeType,
         kind: String,
         opacity: Double = 1.0,
-        createdAt: Double = 0
+        createdAt: Double = 0,
+        isFakeFootprint: Bool = false
     ) {
         self.id = id
         self.x = x
@@ -75,6 +83,7 @@ public struct DecalRecord: Codable, Sendable, Identifiable, Equatable {
         self.kind = kind
         self.opacity = opacity
         self.createdAt = createdAt
+        self.isFakeFootprint = isFakeFootprint
     }
 }
 
@@ -248,6 +257,10 @@ public struct PlayerStats: Codable, Sendable, Equatable {
     public var betrayedAlly: Bool = false
     public var keptPact: Bool = false
     public var rippedButtonsCount: Int = 0
+    public var forgeriesCount: Int = 0
+    public var forgeryCaughtCount: Int = 0
+    public var ghostPrankPoints: Int = 0
+    public var ghostBetWon: Bool = false
 
     public init() {}
 }
@@ -278,6 +291,13 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
     public var bonusCompleted: Bool
     public var silencedAgainstPlayerIds: Set<String>
     public var lastGhostHauntTime: Double
+    public var lastGhostDoorTime: Double
+    public var lastGhostPlaneTime: Double
+    public var lastGhostScareTime: Double
+    public var spookedUntil: Double
+    public var fakeShoeType: ShoeType?
+    public var fakeFootprintCharge: Int
+    public var ghostBet: GhostBet?
     public var lastKillTime: Double
     public var stats: PlayerStats
     public var score: Int
@@ -318,10 +338,90 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
         self.bonusCompleted = false
         self.silencedAgainstPlayerIds = []
         self.lastGhostHauntTime = -999
+        self.lastGhostDoorTime = -999
+        self.lastGhostPlaneTime = -999
+        self.lastGhostScareTime = -999
+        self.spookedUntil = -999
+        self.fakeShoeType = nil
+        self.fakeFootprintCharge = 0
+        self.ghostBet = nil
         self.lastKillTime = -999
         self.stats = PlayerStats()
         self.score = 0
     }
+}
+
+public enum GhostBetKind: String, Codable, Sendable, CaseIterable, Equatable, Identifiable {
+    case killerEscapes
+    case killerCaught
+    case massArrest
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .killerEscapes: return "真凶成功逃脱"
+        case .killerCaught: return "真凶落网翻车"
+        case .massArrest: return "天亮抓走≥4人"
+        }
+    }
+}
+
+public struct GhostBet: Codable, Sendable, Equatable {
+    public let kind: GhostBetKind
+    public let placedAt: Double
+    public var resolvedWon: Bool?
+
+    public init(kind: GhostBetKind, placedAt: Double, resolvedWon: Bool? = nil) {
+        self.kind = kind
+        self.placedAt = placedAt
+        self.resolvedWon = resolvedWon
+    }
+}
+
+public struct PaperPlaneEntity: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let senderId: String
+    public let senderName: String
+    public var x: Double
+    public var y: Double
+    public let vx: Double
+    public let vy: Double
+    public let message: String
+    public let createdAt: Double
+    public let expiresAt: Double
+}
+
+public struct DoorTugState: Codable, Sendable, Equatable {
+    public let doorId: String
+    public var ghostId: String
+    public var ghostName: String
+    public var gripStrength: Double // 0.0 ... 1.0 (ghost pulls up, living bumps down!)
+    public var lastUpdateTime: Double
+}
+
+public struct SoundRipple: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int
+    public let x: Double
+    public let y: Double
+    public let radius: Double
+    public let label: String
+    public let colorHex: String
+    public let createdAt: Double
+    public let expiresAt: Double
+}
+
+public struct InspectionReveal: Codable, Sendable, Equatable {
+    public let seq: Int
+    public let presentedId: String
+    public let inspectorName: String
+    public let itemName: String
+    public let mode: String // "bloodTest" or "stickerRip"
+    public let result: String // "trueBlood", "fakeBlood", "forgedPhoto", "realPhoto"
+    public let headline: String
+    public let trueDetail: String?
+    public let fakeDetail: String?
+    public let timestamp: Double
 }
 
 public struct DoorState: Codable, Sendable, Identifiable, Equatable {
@@ -342,6 +442,16 @@ public struct PresentedEvidence: Codable, Sendable, Identifiable, Equatable {
     public let linkedPlayerIds: [String]
     public let timestamp: Double
     public var wasObjected: Bool
+    public var isPolaroid: Bool
+    public var inspectionState: String // "none", "trueBlood", "fakeBlood", "forgedPhoto", "realPhoto"
+    public var canTestBlood: Bool
+    public var canRipSticker: Bool
+    public var displayRoomName: String?
+    public var displayActLabel: String?
+    public var stickerOffsetX: Double
+    public var stickerOffsetY: Double
+    public var stickerRotation: Double
+    public var targetRoleId: String?
 
     public init(
         id: String,
@@ -354,7 +464,17 @@ public struct PresentedEvidence: Codable, Sendable, Identifiable, Equatable {
         relationText: String,
         linkedPlayerIds: [String],
         timestamp: Double,
-        wasObjected: Bool = false
+        wasObjected: Bool = false,
+        isPolaroid: Bool = false,
+        inspectionState: String = "none",
+        canTestBlood: Bool = false,
+        canRipSticker: Bool = false,
+        displayRoomName: String? = nil,
+        displayActLabel: String? = nil,
+        stickerOffsetX: Double = 0,
+        stickerOffsetY: Double = 0,
+        stickerRotation: Double = 0,
+        targetRoleId: String? = nil
     ) {
         self.id = id
         self.presenterId = presenterId
@@ -367,6 +487,16 @@ public struct PresentedEvidence: Codable, Sendable, Identifiable, Equatable {
         self.linkedPlayerIds = linkedPlayerIds
         self.timestamp = timestamp
         self.wasObjected = wasObjected
+        self.isPolaroid = isPolaroid
+        self.inspectionState = inspectionState
+        self.canTestBlood = canTestBlood
+        self.canRipSticker = canRipSticker
+        self.displayRoomName = displayRoomName
+        self.displayActLabel = displayActLabel
+        self.stickerOffsetX = stickerOffsetX
+        self.stickerOffsetY = stickerOffsetY
+        self.stickerRotation = stickerRotation
+        self.targetRoleId = targetRoleId
     }
 }
 
@@ -394,6 +524,14 @@ public struct LeverageCard: Codable, Sendable, Identifiable, Equatable {
     public var isTorn: Bool
     public var isPresented: Bool
     public let createdAt: Double
+    public var fakeRoomName: String?
+    public var fakeActLabel: String?
+    public var stickerOffsetX: Double
+    public var stickerOffsetY: Double
+    public var stickerRotation: Double
+    public var isForged: Bool
+    public var stickerTorn: Bool
+    public var isBlurry: Bool
 
     public init(
         id: String,
@@ -409,7 +547,15 @@ public struct LeverageCard: Codable, Sendable, Identifiable, Equatable {
         clockTimeText: String,
         isTorn: Bool = false,
         isPresented: Bool = false,
-        createdAt: Double
+        createdAt: Double,
+        fakeRoomName: String? = nil,
+        fakeActLabel: String? = nil,
+        stickerOffsetX: Double = 0,
+        stickerOffsetY: Double = 0,
+        stickerRotation: Double = 0,
+        isForged: Bool = false,
+        stickerTorn: Bool = false,
+        isBlurry: Bool = false
     ) {
         self.id = id
         self.holderId = holderId
@@ -425,6 +571,14 @@ public struct LeverageCard: Codable, Sendable, Identifiable, Equatable {
         self.isTorn = isTorn
         self.isPresented = isPresented
         self.createdAt = createdAt
+        self.fakeRoomName = fakeRoomName
+        self.fakeActLabel = fakeActLabel
+        self.stickerOffsetX = stickerOffsetX
+        self.stickerOffsetY = stickerOffsetY
+        self.stickerRotation = stickerRotation
+        self.isForged = isForged
+        self.stickerTorn = stickerTorn
+        self.isBlurry = isBlurry
     }
 }
 
@@ -522,6 +676,8 @@ public struct RoundtableState: Codable, Sendable, Equatable {
     public var lastObjectionSeq: Int
     public var betrayalBanner: String?
     public var betrayalSeq: Int
+    public var inspectionSeq: Int
+    public var activeInspection: InspectionReveal?
     public var detectiveSearchUsed: Bool
     public var impeachVotes: Set<String>
     public var searchBannerText: String?
@@ -538,6 +694,8 @@ public struct RoundtableState: Codable, Sendable, Equatable {
         self.lastObjectionSeq = 0
         self.betrayalBanner = nil
         self.betrayalSeq = 0
+        self.inspectionSeq = 0
+        self.activeInspection = nil
         self.detectiveSearchUsed = false
         self.impeachVotes = []
         self.searchBannerText = nil
@@ -579,6 +737,11 @@ public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
     /// What a witness can see while this person is in the middle of their errand. Nil off-screen and for yourself.
     public let visibleAct: String?
     public let carriedItemIds: [String]
+    public let fakeShoeType: ShoeType?
+    public let fakeFootprintCharge: Int
+    public let isSpooked: Bool
+    public let ghostBet: GhostBet?
+    public let ghostPrankPoints: Int
 }
 
 public struct ObjectiveRevealEntry: Codable, Sendable, Identifiable, Equatable {
@@ -733,6 +896,9 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let killerSecretTip: String?
     public let taskGuidance: ObjectiveGuidance?
     public let activeTaskProgress: ActiveTaskProgress?
+    public let paperPlanes: [PaperPlaneEntity]
+    public let doorTugs: [DoorTugState]
+    public let soundRipples: [SoundRipple]
     public let replay: ReplayLog?
     public let feedMessages: [String]
 }
@@ -780,5 +946,19 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case voteImpeachDetective
     case castVote(targetPlayerId: String) // or "skip"
     case ghostHaunt(fixtureId: String)
+    case smearFakeBlood(itemId: String, overApplied: Bool)
+    case equipFakeShoeCover(fixtureId: String)
+    case tamperPolaroid(cardId: String, fakeRoomName: String?, fakeActLabel: String?, offsetX: Double, offsetY: Double, rotation: Double)
+    case inspectEvidence(presentedId: String)
+    case tearPolaroidSticker(presentedId: String)
+    case ghostTugDoor(doorId: String, hold: Bool)
+    case ghostThrowPaperPlane(angle: Double, power: Double, templateIndex: Int)
+    case ghostBooNearest
+    case placeGhostBet(kind: GhostBetKind)
+    case jailVentPass(itemId: String)
+    case dragPlantOrDrop(itemId: String, worldX: Double, worldY: Double)
+    case scrubDecal(decalId: Int, amount: Double)
+    case advanceTaskProgress(delta: Double, sloppy: Bool)
+    case snapPhotoAimed(worldX: Double, worldY: Double)
     case returnToLobby
 }
