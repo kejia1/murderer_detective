@@ -27,6 +27,8 @@ public final class WorldScene: SKScene {
     private var doorTugBars: [String: SKNode] = [:]
     private var planeNodes: [String: SKNode] = [:]
     private var rippleNodes: [Int: SKNode] = [:]
+    private let soundEdgeLayer = SKNode()
+    private var soundEdgeArcs: [Int: SKShapeNode] = [:]
     private var actorNodes: [String: SKNode] = [:]
     private var itemNodes: [String: SKSpriteNode] = [:]
     private var renderedDecalIDs: Set<Int> = []
@@ -45,6 +47,11 @@ public final class WorldScene: SKScene {
     private let progressBgNode = SKShapeNode()
     private let progressFillNode = SKSpriteNode()
     private let progressStatusLabel = SKLabelNode()
+    private let channelArcNode = SKShapeNode()
+    private let memoryEchoLayer = SKNode()
+    private var echoPulseBoostUntil: TimeInterval = 0
+    private let traceRingNode = SKNode()
+    private var traceRingTarget: (cat: String, id: String, pos: CGPoint)?
 
     // Sleek camera-attached private mini-map (shows layout + ONLY self + own task dot!)
     private let miniMapNode = SKNode()
@@ -81,6 +88,8 @@ public final class WorldScene: SKScene {
     public var onClickTakeFromContainer: ((String, String) -> Void)?
     public var onClickDoor: ((String, Bool) -> Void)?
     public var onClickFixture: ((FixtureDef) -> Void)?
+    public var onInspectTraces: ((String, String) -> Void)?
+    public var onScrubTraces: ((String, String) -> Void)?
     public var onCompareLineage: ((String, String, String, String) -> Void)?
     public var onViewfinderChanged: ((Bool) -> Void)?
 
@@ -117,6 +126,9 @@ public final class WorldScene: SKScene {
     public var onRingBell: (() -> Void)?
     public var onCancelTask: (() -> Void)?
     public var onToggleMic: (() -> Void)?
+    public var onSetFacing: ((Double) -> Void)?
+    private var lastSentFacingTime: TimeInterval = 0
+    private var lastSentFacingAngle: Double = 0
 
     private var actorTextureCache: [String: SKTexture] = [:]
 
@@ -185,6 +197,22 @@ public final class WorldScene: SKScene {
         hoverBoxNode.addChild(hoverLabelNode)
         guidanceLayer.addChild(hoverBoxNode)
 
+        channelArcNode.lineWidth = 4.0
+        channelArcNode.lineCap = .round
+        channelArcNode.strokeColor = PixelArtFactory.color(hex: "#26C6DA", alpha: 0.95)
+        channelArcNode.fillColor = .clear
+        channelArcNode.zPosition = 82
+        channelArcNode.isHidden = true
+        guidanceLayer.addChild(channelArcNode)
+
+        memoryEchoLayer.zPosition = 58
+        addChild(memoryEchoLayer)
+
+        traceRingNode.zPosition = 86
+        traceRingNode.isHidden = true
+        buildTraceRingButtons()
+        guidanceLayer.addChild(traceRingNode)
+
         cameraFlashOverlay.alpha = 0
         cameraFlashOverlay.zPosition = 98
         worldCamera.addChild(cameraFlashOverlay)
@@ -209,6 +237,9 @@ public final class WorldScene: SKScene {
         lightningOverlay.position = CGPoint(x: scenario.map.worldWidth * 0.5, y: scenario.map.worldHeight * 0.5)
         lightningOverlay.zPosition = 60
         fogLayer.addChild(lightningOverlay)
+
+        soundEdgeLayer.zPosition = 93
+        worldCamera.addChild(soundEdgeLayer)
 
         worldCamera.setScale(0.72)
         positionMiniMap()
@@ -428,6 +459,7 @@ public final class WorldScene: SKScene {
         syncActors(snapshot.players, isBlackout: snapshot.isBlackout)
         syncPaperPlanes(snapshot.paperPlanes)
         syncSoundRipples(snapshot.soundRipples, matchTime: snapshot.matchTime)
+        syncSoundEdgeIndicators(snapshot: snapshot)
         syncAllyBloodline(snapshot: snapshot)
         syncSilhouettes(snapshot.silhouettes, isFlash: snapshot.isLightningFlash)
         // Universal visual atmosphere for match entropy & local player stress
@@ -447,8 +479,187 @@ public final class WorldScene: SKScene {
             stressPulseOverlay.alpha = 0
         }
         updateFog(snapshot: snapshot)
+        syncMemoryEchoes(snapshot: snapshot)
+        updateChannelArc(snapshot: snapshot)
+        updateTraceRing(snapshot: snapshot)
         updatePrivateGuidanceAndPrompt(snapshot: snapshot)
         updateMiniMap(snapshot: snapshot)
+    }
+
+    public func pulseMemoryEchoes() {
+        guard let snap = latestSnapshot else { return }
+        echoPulseBoostUntil = snap.matchTime + 2.6
+        syncMemoryEchoes(snapshot: snap)
+        SoundManager.shared.play(.click, volume: 0.45)
+    }
+
+    private func buildTraceRingButtons() {
+        traceRingNode.removeAllChildren()
+        let ring = SKShapeNode(circleOfRadius: 34)
+        ring.strokeColor = PixelArtFactory.color(hex: "#F48FB1", alpha: 0.52)
+        ring.fillColor = .clear
+        ring.lineWidth = 1.4
+        traceRingNode.addChild(ring)
+
+        let specs: [(name: String, icon: String, dx: CGFloat, dy: CGFloat, color: String)] = [
+            ("inspect", "🔍", 0, 34, "#4FC3F7"),
+            ("scrub", "🧼", -29.5, -17, "#80DEEA"),
+            ("compare", "🧬", 29.5, -17, "#EA80FC")
+        ]
+        for s in specs {
+            let btn = SKShapeNode(circleOfRadius: 14)
+            btn.name = "traceBtn_\(s.name)"
+            btn.position = CGPoint(x: s.dx, y: s.dy)
+            btn.fillColor = PixelArtFactory.color(hex: "#161B26", alpha: 0.94)
+            btn.strokeColor = PixelArtFactory.color(hex: s.color, alpha: 0.95)
+            btn.lineWidth = 1.8
+            let glyph = SKLabelNode(text: s.icon)
+            glyph.fontSize = 13
+            glyph.verticalAlignmentMode = .center
+            glyph.horizontalAlignmentMode = .center
+            glyph.position = CGPoint(x: 0, y: -1)
+            btn.addChild(glyph)
+            traceRingNode.addChild(btn)
+        }
+    }
+
+    private func showTraceRing(category: String, id: String, at pos: CGPoint) {
+        traceRingTarget = (category, id, pos)
+        traceRingNode.position = pos
+        traceRingNode.isHidden = false
+        traceRingNode.setScale(0.65)
+        traceRingNode.run(.scale(to: 1.0, duration: 0.14))
+        SoundManager.shared.play(.click, volume: 0.55)
+    }
+
+    private func hideTraceRing() {
+        traceRingTarget = nil
+        traceRingNode.isHidden = true
+    }
+
+    private func updateTraceRing(snapshot: GameSnapshot) {
+        guard let target = traceRingTarget else { return }
+        guard snapshot.phase == .freeRoam,
+              let me = snapshot.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive,
+              snapshot.traceSummaryByKey["\(target.cat):\(target.id)"] != nil else {
+            hideTraceRing()
+            return
+        }
+        var currentPos = target.pos
+        if target.cat == "player", let p = snapshot.players.first(where: { $0.id == target.id && $0.status == .alive && $0.x >= 0 }) {
+            currentPos = CGPoint(x: p.x, y: p.y)
+        } else if target.cat == "item", let it = snapshot.items.first(where: { $0.id == target.id }), case .floor(_, let ix, let iy) = it.location {
+            currentPos = CGPoint(x: ix, y: iy)
+        }
+        if hypot(Double(currentPos.x) - me.x, Double(currentPos.y) - me.y) > 165.0 {
+            hideTraceRing()
+            return
+        }
+        traceRingTarget = (target.cat, target.id, currentPos)
+        traceRingNode.position = currentPos
+    }
+
+    private func dirtyEntity(at pt: CGPoint, in snap: GameSnapshot) -> (cat: String, id: String, pos: CGPoint)? {
+        let dirtyKeys = Set(snap.traceSummaryByKey.keys)
+        guard !dirtyKeys.isEmpty else { return nil }
+        for item in snap.items where dirtyKeys.contains("item:\(item.id)") {
+            if case .floor(_, let ix, let iy) = item.location, hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 {
+                return ("item", item.id, CGPoint(x: ix, y: iy))
+            }
+        }
+        for p in snap.players where p.status == .alive && p.x >= 0 && dirtyKeys.contains("player:\(p.id)") {
+            if hypot(p.x - Double(pt.x), p.y - Double(pt.y)) <= 28 {
+                return ("player", p.id, CGPoint(x: p.x, y: p.y))
+            }
+        }
+        for d in scenario.map.doors where dirtyKeys.contains("door:\(d.id)") {
+            if hypot(d.x - Double(pt.x), d.y - Double(pt.y)) <= 38 {
+                return ("door", d.id, CGPoint(x: d.x, y: d.y))
+            }
+        }
+        for c in scenario.map.containers where dirtyKeys.contains("container:\(c.id)") {
+            if hypot(c.x - Double(pt.x), c.y - Double(pt.y)) <= 36 {
+                return ("container", c.id, CGPoint(x: c.x, y: c.y))
+            }
+        }
+        for f in scenario.map.fixtures where dirtyKeys.contains("fixture:\(f.id)") {
+            if hypot(f.x - Double(pt.x), f.y - Double(pt.y)) <= 40 {
+                return ("fixture", f.id, CGPoint(x: f.x, y: f.y))
+            }
+        }
+        return nil
+    }
+
+    private func handleTraceRingClick(at pt: CGPoint) -> Bool {
+        guard let target = traceRingTarget, !traceRingNode.isHidden else { return false }
+        let local = CGPoint(x: pt.x - traceRingNode.position.x, y: pt.y - traceRingNode.position.y)
+        let checks: [(name: String, pos: CGPoint)] = [
+            ("inspect", CGPoint(x: 0, y: 34)),
+            ("scrub", CGPoint(x: -29.5, y: -17)),
+            ("compare", CGPoint(x: 29.5, y: -17))
+        ]
+        for c in checks where hypot(local.x - c.pos.x, local.y - c.pos.y) <= 18 {
+            switch c.name {
+            case "inspect":
+                spawnTaskSparks(at: target.pos, hex: "#4FC3F7")
+                SoundManager.shared.play(.click, volume: 0.7)
+                onInspectTraces?(target.cat, target.id)
+            case "scrub":
+                spawnTaskSparks(at: target.pos, hex: "#80DEEA")
+                SoundManager.shared.play(.click, volume: 0.7)
+                onScrubTraces?(target.cat, target.id)
+            case "compare":
+                triggerCompareLineage(explicitTarget: (target.cat, target.id, target.pos))
+            default:
+                break
+            }
+            hideTraceRing()
+            return true
+        }
+        return false
+    }
+
+    private func syncMemoryEchoes(snapshot: GameSnapshot) {
+        memoryEchoLayer.removeAllChildren()
+        guard snapshot.phase == .freeRoam, !snapshot.observedFacts.isEmpty else { return }
+        let tileSize = scenario.map.tileSize
+        let isBoosted = snapshot.matchTime < echoPulseBoostUntil
+        for (idx, obs) in snapshot.observedFacts.suffix(8).enumerated() {
+            guard let room = scenario.map.rooms.first(where: { $0.name == obs.roomLabel }) else { continue }
+            let rect = room.worldRect(tileSize: tileSize)
+            let cx = (rect.minX + rect.maxX) * 0.5
+            let cy = (rect.minY + rect.maxY) * 0.5
+            let spanX = max(12.0, (rect.maxX - rect.minX) * 0.28)
+            let spanY = max(12.0, (rect.maxY - rect.minY) * 0.28)
+            let stableSeed = obs.id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+            let ox = Double((abs(stableSeed) % 11) - 5) / 5.0 * spanX
+            let oy = Double((abs(stableSeed / 11) % 11) - 5) / 5.0 * spanY
+            let pos = CGPoint(x: cx + ox, y: cy + oy)
+
+            let baseAlpha = max(0.24, min(0.86, obs.confidence * (obs.isBlurred ? 0.62 : 0.92)))
+            let pulse = 0.85 + 0.15 * sin(snapshot.matchTime * 3.0 + Double(idx))
+            let alpha = CGFloat(min(1.0, baseAlpha * pulse * (isBoosted ? 1.45 : 1.0)))
+            let colorHex = obs.isBlurred ? "#9FA8DA" : (obs.confidence >= 0.7 ? "#80CBC4" : "#FFE082")
+            let radius: CGFloat = (obs.isBlurred ? 24.0 : 18.0) + CGFloat(isBoosted ? 8.0 : 0.0)
+
+            let baseCircle = CGPath(ellipseIn: CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2), transform: nil)
+            let ringPath: CGPath = obs.isBlurred ? baseCircle.copy(dashingWithPhase: CGFloat(snapshot.matchTime * 10), lengths: [5, 5]) : baseCircle
+            let ring = SKShapeNode(path: ringPath)
+            ring.strokeColor = PixelArtFactory.color(hex: colorHex, alpha: alpha)
+            ring.fillColor = PixelArtFactory.color(hex: colorHex, alpha: alpha * 0.16)
+            ring.lineWidth = isBoosted ? 2.4 : 1.5
+            ring.position = pos
+            memoryEchoLayer.addChild(ring)
+
+            let icon = SKLabelNode(text: obs.isBlurred ? "🌫" : "👁")
+            icon.fontSize = isBoosted ? 14 : 11
+            icon.alpha = alpha
+            icon.verticalAlignmentMode = .center
+            icon.horizontalAlignmentMode = .center
+            icon.position = pos
+            memoryEchoLayer.addChild(icon)
+        }
     }
 
     public func convertSwiftUILocationToWorld(_ point: CGPoint, viewSize: CGSize) -> Point2D {
@@ -525,6 +736,69 @@ public final class WorldScene: SKScene {
                 ring.alpha = CGFloat(max(0.0, 1.0 - progress))
             }
             node.alpha = CGFloat(max(0.0, 1.0 - progress * 0.88))
+        }
+    }
+
+    private func syncSoundEdgeIndicators(snapshot: GameSnapshot) {
+        guard snapshot.phase == .freeRoam,
+              let me = snapshot.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else {
+            for (_, arc) in soundEdgeArcs { arc.removeFromParent() }
+            soundEdgeArcs.removeAll()
+            return
+        }
+        let ripples = snapshot.soundRipples
+        let activeIDs = Set(ripples.map(\.id))
+        for (id, arc) in soundEdgeArcs where !activeIDs.contains(id) {
+            arc.removeFromParent()
+            soundEdgeArcs.removeValue(forKey: id)
+        }
+        let camHalfW = max(120.0, Double(size.width * worldCamera.xScale) * 0.5)
+        let camHalfH = max(90.0, Double(size.height * worldCamera.yScale) * 0.5)
+        let ringRadius = min(camHalfW, camHalfH) * 0.62
+
+        for r in ripples {
+            let dx = r.x - me.x
+            let dy = r.y - me.y
+            let dist = hypot(dx, dy)
+            // Skip noises right on top of the local player
+            guard dist > 48.0 else {
+                soundEdgeArcs[r.id]?.isHidden = true
+                continue
+            }
+            let angle = atan2(dy, dx)
+            var delta = angle - me.facingAngle
+            while delta > Double.pi { delta -= Double.pi * 2.0 }
+            while delta < -Double.pi { delta += Double.pi * 2.0 }
+            let outsideCone = abs(delta) > VisibilitySystem.defaultHalfConeRadians
+            let offScreen = abs(r.x - Double(worldCamera.position.x)) > (camHalfW * 0.88)
+                || abs(r.y - Double(worldCamera.position.y)) > (camHalfH * 0.88)
+            guard outsideCone || offScreen else {
+                soundEdgeArcs[r.id]?.isHidden = true
+                continue
+            }
+            let arc: SKShapeNode
+            if let existing = soundEdgeArcs[r.id] {
+                arc = existing
+            } else {
+                arc = SKShapeNode()
+                let p = CGMutablePath()
+                p.addArc(center: .zero, radius: CGFloat(ringRadius), startAngle: -0.22, endAngle: 0.22, clockwise: false)
+                arc.path = p
+                arc.lineWidth = 3.2
+                arc.lineCap = .round
+                arc.fillColor = .clear
+                soundEdgeLayer.addChild(arc)
+                soundEdgeArcs[r.id] = arc
+            }
+            arc.isHidden = false
+            arc.strokeColor = PixelArtFactory.color(hex: r.colorHex, alpha: 0.88)
+            arc.zRotation = CGFloat(angle)
+            let duration = max(0.2, r.expiresAt - r.createdAt)
+            let progress = max(0.0, min(1.0, (snapshot.matchTime - r.createdAt) / duration))
+            let distFade = max(0.32, min(1.0, 1.0 - dist / 900.0))
+            arc.alpha = CGFloat((1.0 - progress) * distFade)
+            arc.setScale(CGFloat(0.95 + progress * 0.08))
         }
     }
 
@@ -1252,6 +1526,31 @@ public final class WorldScene: SKScene {
                 traceDot.isHidden = true
                 container.addChild(traceDot)
 
+                let gazeCone = SKShapeNode()
+                gazeCone.name = "gazeCone"
+                let wedge = CGMutablePath()
+                let coneDist: CGFloat = 108.0
+                let halfCone = CGFloat(VisibilitySystem.defaultHalfConeRadians)
+                wedge.move(to: .zero)
+                wedge.addArc(center: .zero, radius: coneDist, startAngle: -halfCone, endAngle: halfCone, clockwise: false)
+                wedge.closeSubpath()
+                gazeCone.path = wedge
+                gazeCone.fillColor = PixelArtFactory.color(hex: "#FFE082", alpha: 0.08)
+                gazeCone.strokeColor = PixelArtFactory.color(hex: "#FFE082", alpha: 0.14)
+                gazeCone.lineWidth = 0.8
+                gazeCone.zPosition = -4
+                gazeCone.isHidden = true
+                container.addChild(gazeCone)
+
+                let otherChannelArc = SKShapeNode()
+                otherChannelArc.name = "otherChannelArc"
+                otherChannelArc.lineWidth = 3.0
+                otherChannelArc.lineCap = .round
+                otherChannelArc.fillColor = .clear
+                otherChannelArc.zPosition = 5
+                otherChannelArc.isHidden = true
+                container.addChild(otherChannelArc)
+
                 actorLayer.addChild(container)
                 actorNodes[p.id] = container
             }
@@ -1339,6 +1638,33 @@ public final class WorldScene: SKScene {
                 matchRing.isHidden = !showMatch
             }
 
+            if let gazeCone = container.childNode(withName: "gazeCone") as? SKShapeNode {
+                let showGaze = (p.id != localPlayerId && p.status == .alive && !p.isHidden && !isBlackout)
+                gazeCone.isHidden = !showGaze
+                if showGaze {
+                    gazeCone.zRotation = CGFloat(p.facingAngle)
+                }
+            }
+
+            if let otherArc = container.childNode(withName: "otherChannelArc") as? SKShapeNode {
+                if p.id != localPlayerId, p.status == .alive, !p.isHidden, let prog = p.activeChannelProgress {
+                    otherArc.isHidden = false
+                    let startAngle = CGFloat.pi * 0.5
+                    let endAngle = startAngle - CGFloat(prog) * CGFloat.pi * 2.0
+                    let arc = CGMutablePath()
+                    arc.addArc(center: .zero, radius: 24.0, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+                    otherArc.path = arc
+                    switch p.activeChannelKind {
+                    case .scrubTrace: otherArc.strokeColor = PixelArtFactory.color(hex: "#80DEEA", alpha: 0.85)
+                    case .compareLineage: otherArc.strokeColor = PixelArtFactory.color(hex: "#EA80FC", alpha: 0.85)
+                    case .smearFakeBlood, .tamperPolaroid: otherArc.strokeColor = PixelArtFactory.color(hex: "#FF7043", alpha: 0.85)
+                    case .plantItem, .none: otherArc.strokeColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.85)
+                    }
+                } else {
+                    otherArc.isHidden = true
+                }
+            }
+
             if let label = container.childNode(withName: "label") as? SKLabelNode {
                 let badge = p.isDetective ? "🏅" : (p.status == .jailed ? "⛓" : (p.status == .dead ? "👻" : ""))
                 let mic = speakingPlayerIds.contains(p.id) ? "🔊" : ""
@@ -1402,7 +1728,15 @@ public final class WorldScene: SKScene {
         }
         fogShapeNode.isHidden = false
         let radius = snapshot.isBlackout ? (snapshot.isLightningFlash ? 1800.0 : 138.0) : 310.0
-        let poly = VisibilitySystem.computeVisibilityPolygon(origin: Point2D(x: me.x, y: me.y), radius: radius, walls: walls, rayCount: 72)
+        var doorStateMap: [String: DoorState] = [:]
+        for ds in snapshot.doors { doorStateMap[ds.id] = ds }
+        let dynWalls = VisibilitySystem.dynamicWallSegments(staticWalls: walls, doors: scenario.map.doors, doorStates: doorStateMap)
+        let poly: [Point2D]
+        if snapshot.isLightningFlash {
+            poly = VisibilitySystem.computeVisibilityPolygon(origin: Point2D(x: me.x, y: me.y), radius: radius, walls: dynWalls, rayCount: 72)
+        } else {
+            poly = VisibilitySystem.computeVisibilityPolygon(origin: Point2D(x: me.x, y: me.y), radius: radius, walls: dynWalls, rayCount: 72, facingAngle: me.facingAngle)
+        }
 
         let path = CGMutablePath()
         let big = CGRect(x: -400, y: -400, width: scenario.map.worldWidth + 800, height: scenario.map.worldHeight + 800)
@@ -1428,6 +1762,29 @@ public final class WorldScene: SKScene {
         )
 
         lightningOverlay.alpha = snapshot.isLightningFlash ? 0.55 : 0.0
+    }
+
+    private func updateChannelArc(snapshot: GameSnapshot) {
+        guard snapshot.phase == .freeRoam,
+              let ch = snapshot.activeChannel,
+              let me = snapshot.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else {
+            channelArcNode.isHidden = true
+            return
+        }
+        channelArcNode.isHidden = false
+        let r: CGFloat = 26.0
+        let startAngle = CGFloat.pi * 0.5
+        let endAngle = startAngle - CGFloat(ch.progress) * CGFloat.pi * 2.0
+        let arc = CGMutablePath()
+        arc.addArc(center: CGPoint(x: me.x, y: me.y), radius: r, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+        channelArcNode.path = arc
+        switch ch.kind {
+        case .scrubTrace: channelArcNode.strokeColor = PixelArtFactory.color(hex: "#80DEEA", alpha: 0.95)
+        case .compareLineage: channelArcNode.strokeColor = PixelArtFactory.color(hex: "#EA80FC", alpha: 0.95)
+        case .smearFakeBlood, .tamperPolaroid: channelArcNode.strokeColor = PixelArtFactory.color(hex: "#FF7043", alpha: 0.95)
+        case .plantItem: channelArcNode.strokeColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.95)
+        }
     }
 
     // MARK: - Keyboard Handling (Local Event Monitor + ↑↓←→ / WASD — immune to SwiftUI focus loss!)
@@ -1582,9 +1939,11 @@ public final class WorldScene: SKScene {
             onTossDistraction?(Double(lastMouseWorld.x), Double(lastMouseWorld.y))
         case 7: // X: compare residue lineage against nearest visible dirty entity
             triggerCompareLineage()
-        case 53: // Esc: cancel viewfinder or channeling task
+        case 53: // Esc: cancel viewfinder, trace ring, or channeling task
             if isViewfinderActive {
                 isViewfinderActive = false
+            } else if !traceRingNode.isHidden {
+                hideTraceRing()
             } else {
                 onCancelTask?()
             }
@@ -1599,6 +1958,25 @@ public final class WorldScene: SKScene {
     public override func mouseMoved(with event: NSEvent) {
         let pt = event.location(in: self)
         lastMouseWorld = pt
+        // Stationary mouse-look: smoothly rotate flashlight/vision cone toward cursor during freeRoam
+        if let snap = latestSnapshot, snap.phase == .freeRoam,
+           let me = snap.players.first(where: { $0.id == localPlayerId }),
+           me.status == .alive, !isPullingSlingshot, tuggingDoorId == nil {
+            let dx = Double(pt.x) - me.x
+            let dy = Double(pt.y) - me.y
+            if hypot(dx, dy) > 16.0 {
+                let angle = atan2(dy, dx)
+                let now = CACurrentMediaTime()
+                var delta = angle - lastSentFacingAngle
+                while delta > Double.pi { delta -= Double.pi * 2.0 }
+                while delta < -Double.pi { delta += Double.pi * 2.0 }
+                if (now - lastSentFacingTime) >= 0.07 && abs(delta) > 0.08 {
+                    lastSentFacingTime = now
+                    lastSentFacingAngle = angle
+                    onSetFacing?(angle)
+                }
+            }
+        }
         if isViewfinderActive {
             viewfinderNode.position = pt
             hoverBoxNode.isHidden = true
@@ -1636,23 +2014,31 @@ public final class WorldScene: SKScene {
             return
         }
 
+        // 2a. Trace radial ring icon clicks (🔍 inspect / 🧼 scrub / 🧬 compare)
+        if !traceRingNode.isHidden {
+            if handleTraceRingClick(at: pt) {
+                return
+            }
+            hideTraceRing()
+        }
+
         // 2b. Alive Shift-click: compare residue lineage directly on clicked dirty entity (zero text card!)
         if me.status == .alive && event.modifierFlags.contains(.shift) {
-            if let item = snap.items.first(where: {
-                if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
-                return false
-            }), case .floor(_, let ix, let iy) = item.location {
-                triggerCompareLineage(explicitTarget: ("item", item.id, CGPoint(x: ix, y: iy)))
+            if let dirty = dirtyEntity(at: pt, in: snap) {
+                triggerCompareLineage(explicitTarget: dirty)
                 return
             }
-            if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 38 }) {
-                triggerCompareLineage(explicitTarget: ("door", d.id, CGPoint(x: d.x, y: d.y)))
-                return
+        }
+
+        // 2c. Alive direct-click on another dirty player opens diegetic 3-icon trace ring
+        if let target = snap.players.first(where: { $0.id != me.id && $0.status == .alive && $0.x >= 0 && hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 28 }),
+           snap.traceSummaryByKey["player:\(target.id)"] != nil {
+            if hypot(target.x - me.x, target.y - me.y) <= 135 {
+                showTraceRing(category: "player", id: target.id, at: CGPoint(x: target.x, y: target.y))
+            } else {
+                pulseHighlight(at: CGPoint(x: target.x, y: target.y), label: "走近查看痕迹")
             }
-            if let target = snap.players.first(where: { $0.id != me.id && $0.status == .alive && $0.x >= 0 && hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 28 }) {
-                triggerCompareLineage(explicitTarget: ("player", target.id, CGPoint(x: target.x, y: target.y)))
-                return
-            }
+            return
         }
 
         // 3. Alive direct-click: floor item pickup (must click on the item itself!)
@@ -1715,9 +2101,36 @@ public final class WorldScene: SKScene {
             return
         }
 
-        // 7. Alive: start rag-scrubbing a floor decal directly under the cursor!
+        // 7. Alive: open trace ring on dirty container/fixture fallback before decal scrub
+        if let dirty = dirtyEntity(at: pt, in: snap), (dirty.cat == "container" || dirty.cat == "fixture" || dirty.cat == "player") {
+            if hypot(Double(dirty.pos.x) - me.x, Double(dirty.pos.y) - me.y) <= 135 {
+                showTraceRing(category: dirty.cat, id: dirty.id, at: dirty.pos)
+            } else {
+                pulseHighlight(at: dirty.pos, label: "走近查看痕迹")
+            }
+            return
+        }
+
+        // 8. Alive: start rag-scrubbing a floor decal directly under the cursor!
         scrubLastPoint = pt
         tryScrubDecal(at: pt, me: me, snap: snap, force: true)
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else { return }
+        let pt = event.location(in: self)
+        lastMouseWorld = pt
+        if let dirty = dirtyEntity(at: pt, in: snap) {
+            if hypot(Double(dirty.pos.x) - me.x, Double(dirty.pos.y) - me.y) <= 140 {
+                showTraceRing(category: dirty.cat, id: dirty.id, at: dirty.pos)
+            } else {
+                pulseHighlight(at: dirty.pos, label: "走近查看痕迹")
+            }
+        } else {
+            hideTraceRing()
+        }
     }
 
     public func pulseNearestInteractable() {
@@ -1796,11 +2209,18 @@ public final class WorldScene: SKScene {
             self.hoverLabelNode.position = CGPoint(x: 0, y: rad + 5)
             self.hoverBoxNode.isHidden = false
         }
+        let dirtyKeys = Set(snap.traceSummaryByKey.keys)
         if let item = snap.items.first(where: {
             if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
             return false
         }), case .floor(_, let ix, let iy) = item.location {
-            showBox(CGPoint(x: ix, y: iy), 16, hypot(ix - me.x, iy - me.y) <= 108 ? "🖱拾取" : "走近拾取")
+            let traceCue = dirtyKeys.contains("item:\(item.id)") ? "·右键🧬" : ""
+            showBox(CGPoint(x: ix, y: iy), 16, (hypot(ix - me.x, iy - me.y) <= 108 ? "🖱拾取" : "走近拾取") + traceCue)
+            return
+        }
+        if let target = snap.players.first(where: { $0.id != me.id && $0.status == .alive && $0.x >= 0 && hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 28 }),
+           dirtyKeys.contains("player:\(target.id)") {
+            showBox(CGPoint(x: target.x, y: target.y), 20, "🧬点击痕环")
             return
         }
         if let d = snap.decals.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 26 }) {
@@ -1809,7 +2229,8 @@ public final class WorldScene: SKScene {
         }
         if let c = scenario.map.containers.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }),
            snap.items.contains(where: { $0.location == .container(containerId: c.id) }) {
-            showBox(CGPoint(x: c.x, y: c.y), 22, "🖱拉开")
+            let traceCue = dirtyKeys.contains("container:\(c.id)") ? "·右键🧬" : ""
+            showBox(CGPoint(x: c.x, y: c.y), 22, "🖱拉开" + traceCue)
             return
         }
         if let f = scenario.map.fixtures.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 40 }) {
@@ -1821,11 +2242,13 @@ public final class WorldScene: SKScene {
             else if f.hasCapability(.meetingBell) { txt = "🔔点击摇铃" }
             else if f.hasCapability(.disguiseStation) { txt = "👢点击鞋架" }
             else { txt = "🖱交互" }
-            showBox(CGPoint(x: f.x, y: f.y), 24, txt)
+            let traceCue = dirtyKeys.contains("fixture:\(f.id)") ? "·右键🧬" : ""
+            showBox(CGPoint(x: f.x, y: f.y), 24, txt + traceCue)
             return
         }
         if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }) {
-            showBox(CGPoint(x: d.x, y: d.y), 22, "🚪开关")
+            let traceCue = dirtyKeys.contains("door:\(d.id)") ? "·右键🧬" : ""
+            showBox(CGPoint(x: d.x, y: d.y), 22, "🚪开关" + traceCue)
             return
         }
         hoverBoxNode.isHidden = true

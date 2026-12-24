@@ -5,12 +5,36 @@ import Foundation
 public struct BotRunner: Sendable {
     private var waypoints: [String: Point2D] = [:]
     private var decisionCooldown: [String: Double] = [:]
+    private var beliefs: [String: ActorBeliefState] = [:]
+    private var processedBeliefEvents: [String: Set<String>] = [:]
+    private var lastMatchTime: Double = -1.0
 
     public init() {}
 
+    public mutating func reset() {
+        waypoints.removeAll()
+        decisionCooldown.removeAll()
+        beliefs.removeAll()
+        processedBeliefEvents.removeAll()
+        lastMatchTime = -1.0
+    }
+
+    public func beliefState(for botId: String) -> ActorBeliefState {
+        beliefs[botId] ?? ActorBeliefState()
+    }
+
     public mutating func step(engine: MatchEngine, dt: Double) async {
+        let phaseNow = await engine.currentPhase()
+        if phaseNow == .lobby {
+            if !beliefs.isEmpty || !processedBeliefEvents.isEmpty || !waypoints.isEmpty {
+                reset()
+            }
+            return
+        }
+
         let ids = await engine.allPlayerIDs()
         let scenario = await engine.currentScenario()
+        var resetChecked = false
 
         for id in ids {
             let phase = await engine.currentPhase()
@@ -19,6 +43,13 @@ public struct BotRunner: Sendable {
 
             // Immediate 2.5s Last-Breath reaction when killed!
             let snap = await engine.snapshot(for: id)
+            if !resetChecked {
+                resetChecked = true
+                if lastMatchTime >= 0 && snap.matchTime < lastMatchTime {
+                    reset()
+                }
+                lastMatchTime = snap.matchTime
+            }
             if let lb = snap.lastBreath, !lb.triggered {
                 if Int.random(in: 0..<100) < 60 {
                     _ = await engine.handleCommand(.struggleLastBreath, from: id)
@@ -26,9 +57,72 @@ public struct BotRunner: Sendable {
                 continue
             }
 
+            // Update persistent subjective belief state using deduplicated one-shot events + passive cooling.
+            var botBelief = BeliefStateEngine.apply(.passiveDecay(dt: dt), to: beliefs[id] ?? ActorBeliefState(), selfId: id)
+            var seen = processedBeliefEvents[id] ?? []
+            let nameToId = Dictionary(snap.players.map { ($0.displayName, $0.id) }, uniquingKeysWith: { a, _ in a })
+
+            for obs in snap.observedFacts where obs.confidence >= 0.56 && !obs.isBlurred {
+                let key = "obs:\(obs.factId)"
+                if seen.insert(key).inserted, let aid = nameToId[obs.subjectLabel] {
+                    let isHot = (obs.verbLabel == "篡改时间" || obs.verbLabel == "拉动电闸" || obs.verbLabel == "下手灭口" || obs.verbLabel == "擦拭痕迹")
+                    if isHot {
+                        botBelief = BeliefStateEngine.apply(.observedSuspiciousAct(actorId: aid, weight: 22.0 * obs.confidence), to: botBelief, selfId: id)
+                    }
+                }
+            }
+            for sig in snap.diffusedSignals where sig.hopCount >= 1 {
+                if sig.isMutated, let mutator = sig.chain.last, mutator != id {
+                    let key = "sigm:\(sig.id)"
+                    if seen.insert(key).inserted {
+                        botBelief = BeliefStateEngine.apply(.mutatedRumorHeard(actorId: mutator, weight: 18.0), to: botBelief, selfId: id)
+                    }
+                } else if !sig.isMutated, let relayActor = sig.chain.last, relayActor != id {
+                    let key = "sigf:\(sig.id)"
+                    if seen.insert(key).inserted {
+                        botBelief = BeliefStateEngine.apply(.allySupported(actorId: relayActor, weight: 8.0), to: botBelief, selfId: id)
+                    }
+                }
+            }
+            for impId in snap.impossibleTransitPlayerIds where impId != id {
+                let key = "imp:\(impId)"
+                if seen.insert(key).inserted {
+                    botBelief = BeliefStateEngine.apply(.contradictionFlagged(actorId: impId, weight: 32.0), to: botBelief, selfId: id)
+                }
+            }
+            for mKey in snap.matchedLineageKeys where mKey.hasPrefix("player:") {
+                let aid = String(mKey.dropFirst("player:".count))
+                if aid != id {
+                    let key = "lin:\(aid)"
+                    if seen.insert(key).inserted {
+                        botBelief = BeliefStateEngine.apply(.lineageMatched(actorId: aid, weight: 26.0), to: botBelief, selfId: id)
+                    }
+                }
+            }
+            for c in snap.contracts where c.status == .breached {
+                let breaker = c.counterpartyId
+                if breaker != id {
+                    let key = "ctrb:\(c.id)"
+                    if seen.insert(key).inserted {
+                        botBelief = BeliefStateEngine.apply(.contractBreached(actorId: breaker, weight: 30.0), to: botBelief, selfId: id)
+                    }
+                }
+            }
+            for pact in snap.secretPacts where pact.status == "active" {
+                let allyId = (pact.proposerId == id) ? pact.targetId : pact.proposerId
+                if allyId != id {
+                    let key = "pact:\(pact.id)"
+                    if seen.insert(key).inserted {
+                        botBelief = BeliefStateEngine.apply(.allySupported(actorId: allyId, weight: 18.0), to: botBelief, selfId: id)
+                    }
+                }
+            }
+            beliefs[id] = botBelief
+            processedBeliefEvents[id] = seen
+
             if decisionCooldown[id, default: 0] > 0 {
-                // Smoothly walk toward active waypoint during freeRoam
-                if phase == .freeRoam, p.status == .alive, let target = waypoints[id] {
+                // Smoothly walk toward active waypoint during freeRoam (hold still while channeling!)
+                if phase == .freeRoam, p.status == .alive, snap.activeChannel == nil, let target = waypoints[id] {
                     let dx = target.x - p.x
                     let dy = target.y - p.y
                     if hypot(dx, dy) > 16 {
@@ -94,11 +188,21 @@ public struct BotRunner: Sendable {
                 if p.urgency != desiredUrgency && Int.random(in: 0..<100) < 40 {
                     _ = await engine.handleCommand(.setActionUrgency(urgency: desiredUrgency), from: id)
                 }
-                // Trace awareness: scrub residue traces off self before walking into crowds, or inspect dirty nearby objects!
+                // Respect active wind-up channel: stand still to finish, or panic-cancel if someone walks right up during a risky act!
+                if let ch = snap.activeChannel {
+                    let risky = (ch.kind == .smearFakeBlood || ch.kind == .plantItem || ch.kind == .tamperPolaroid)
+                    let closeWitness = snap.players.contains { $0.id != id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 62 }
+                    if risky && closeWitness && Int.random(in: 0..<100) < 45 {
+                        _ = await engine.handleCommand(.cancelActionChannel, from: id)
+                    }
+                    decisionCooldown[id] = 0.25
+                    continue
+                }
+                // Trace awareness: scrub residue traces off self before walking into crowds, or inspect/compare dirty nearby objects!
                 if let meView = snap.players.first(where: { $0.id == id }),
                    !meView.traceKinds.isEmpty,
                    Int.random(in: 0..<100) < 35 {
-                    _ = await engine.handleCommand(.scrubEntityTraces(category: "player", entityId: id), from: id)
+                    _ = await engine.handleCommand(.startActionChannel(kind: .scrubTrace, targetCategory: "player", targetId: id), from: id)
                 } else if !p.isKiller,
                           p.focus >= 20,
                           let dirtyKey = snap.traceSummaryByKey.keys.first(where: { $0.hasPrefix("door:") || $0.hasPrefix("item:") }),
@@ -111,7 +215,7 @@ public struct BotRunner: Sendable {
                            Int.random(in: 0..<100) < 40 {
                             let otherParts = otherKey.split(separator: ":", maxSplits: 1).map(String.init)
                             if otherParts.count == 2 {
-                                _ = await engine.handleCommand(.compareLineage(catA: parts[0], idA: parts[1], catB: otherParts[0], idB: otherParts[1]), from: id)
+                                _ = await engine.handleCommand(.startActionChannel(kind: .compareLineage, targetCategory: "\(parts[0]):\(parts[1])", targetId: "\(otherParts[0]):\(otherParts[1])"), from: id)
                             }
                         } else {
                             _ = await engine.handleCommand(.inspectEntityTraces(category: parts[0], entityId: parts[1]), from: id)
@@ -159,7 +263,7 @@ public struct BotRunner: Sendable {
                         if nearbyOthers == 0 && Int.random(in: 0..<100) < strikeChance {
                             _ = await engine.handleCommand(.killPlayer(targetPlayerId: target.id), from: id)
                         } else if let carried = snap.items.first(where: { $0.location == .player(playerId: id) }), Int.random(in: 0..<100) < 28 {
-                            _ = await engine.handleCommand(.plantItemOnPlayer(itemId: carried.id, targetPlayerId: target.id), from: id)
+                            _ = await engine.handleCommand(.startActionChannel(kind: .plantItem, targetCategory: carried.id, targetId: target.id), from: id)
                         }
                     }
                 }
@@ -170,7 +274,7 @@ public struct BotRunner: Sendable {
                        $0.location == .player(playerId: id) && !$0.hasFakeBlood && !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody")
                    }) {
                     let overApplied = Int.random(in: 0..<100) < 30
-                    _ = await engine.handleCommand(.smearFakeBlood(itemId: cleanItem.id, overApplied: overApplied), from: id)
+                    _ = await engine.handleCommand(.startActionChannel(kind: .smearFakeBlood, targetCategory: overApplied ? "over" : "clean", targetId: cleanItem.id), from: id)
                 }
 
                 // 4. Pursue own secret victim-linked task using taskGuidance!
@@ -191,22 +295,40 @@ public struct BotRunner: Sendable {
                         decisionCooldown[id] = 0.45
                         continue
                     } else {
-                        // Clean BFS doorway routing across rooms so bots never snag on walls!
+                        // Weighted Dijkstra doorway routing sharing locked-door penalties with SpatiotemporalEngine!
+                        let lockedDoors = Set(snap.doors.filter(\.isLocked).map(\.id))
                         if p.roomId != g.targetRoomId,
-                           let nextDoor = nextDoorToward(fromRoom: p.roomId, toRoom: g.targetRoomId, map: scenario.map) {
+                           let nextDoor = SpatiotemporalEngine.nextDoorToward(fromRoom: p.roomId, toRoom: g.targetRoomId, map: scenario.map, lockedDoorIds: lockedDoors) {
+                            let isNextLocked = lockedDoors.contains(nextDoor.id)
                             let destRoomId = (nextDoor.roomA == p.roomId) ? nextDoor.roomB : nextDoor.roomA
-                            if let destRoom = scenario.map.rooms.first(where: { $0.id == destRoomId }) {
+                            let doorReach = hypot(p.x - nextDoor.x, p.y - nextDoor.y)
+                            if isNextLocked && doorReach <= 54 {
+                                // Don't blindly grind against a locked door; pick a temporary detour inside current room
+                                if let curRoom = scenario.map.rooms.first(where: { $0.id == p.roomId }) {
+                                    let rr = curRoom.worldRect(tileSize: scenario.map.tileSize)
+                                    waypoints[id] = Point2D(
+                                        x: Double.random(in: (rr.minX + 36)...(rr.maxX - 36)),
+                                        y: Double.random(in: (rr.minY + 36)...(rr.maxY - 36))
+                                    )
+                                }
+                            } else if let destRoom = scenario.map.rooms.first(where: { $0.id == destRoomId }) {
                                 let rr = destRoom.worldRect(tileSize: scenario.map.tileSize)
                                 let cx = (rr.minX + rr.maxX) * 0.5
                                 let cy = (rr.minY + rr.maxY) * 0.5
-                                if hypot(p.x - nextDoor.x, p.y - nextDoor.y) > 22 {
-                                    waypoints[id] = Point2D(x: nextDoor.x, y: nextDoor.y)
+                                // Stay inside the current room while approaching. The door seam sits in the wall gap.
+                                let onCurrentSide = nextDoor.isHorizontal ? (p.y >= nextDoor.y ? 1.0 : -1.0) : (p.x >= nextDoor.x ? 1.0 : -1.0)
+                                if doorReach > 70 {
+                                    if nextDoor.isHorizontal {
+                                        waypoints[id] = Point2D(x: nextDoor.x, y: nextDoor.y + onCurrentSide * 52)
+                                    } else {
+                                        waypoints[id] = Point2D(x: nextDoor.x + onCurrentSide * 52, y: nextDoor.y)
+                                    }
                                 } else if nextDoor.isHorizontal {
                                     let sign = (cy > nextDoor.y) ? 1.0 : -1.0
-                                    waypoints[id] = Point2D(x: nextDoor.x, y: nextDoor.y + sign * 48)
+                                    waypoints[id] = Point2D(x: nextDoor.x, y: nextDoor.y + sign * 56)
                                 } else {
                                     let sign = (cx > nextDoor.x) ? 1.0 : -1.0
-                                    waypoints[id] = Point2D(x: nextDoor.x + sign * 48, y: nextDoor.y)
+                                    waypoints[id] = Point2D(x: nextDoor.x + sign * 52, y: nextDoor.y)
                                 }
                             } else {
                                 waypoints[id] = Point2D(x: nextDoor.x, y: nextDoor.y)
@@ -322,31 +444,27 @@ public struct BotRunner: Sendable {
                     let overrideRoom: String? = p.isKiller ? scenario.map.rooms.first(where: { $0.id != signal.roomId })?.id : nil
                     _ = await engine.handleCommand(.relaySignal(signalId: signal.id, intent: intent, overrideRoomId: overrideRoom), from: id)
                 }
-                // 5. Smart vote using subjective observedFacts + suspicion + silence deals + strategic betrayals!
+                // 5. Strategic vote driven by persistent BeliefStateEngine (killers frame momentum; innocents weigh direct evidence & trust)
                 if rt.votes[id] == nil {
-                    var subjectiveBias: [String: Int] = [:]
-                    for obs in snap.observedFacts where obs.confidence >= 0.56 && !obs.isBlurred {
-                        if let match = candidates.first(where: { $0.displayName == obs.subjectLabel }) {
-                            let isHot = (obs.verbLabel == "篡改时间" || obs.verbLabel == "拉动电闸" || obs.verbLabel == "下手灭口" || obs.verbLabel == "擦拭痕迹")
-                            if isHot {
-                                subjectiveBias[match.id, default: 0] += 18
-                            }
-                        }
-                    }
+                    let botBelief = beliefs[id] ?? ActorBeliefState()
+                    let votableIds = votable.map(\.id)
+                    let pick = BeliefStateEngine.pickVoteTarget(
+                        isKiller: p.isKiller,
+                        candidates: votableIds,
+                        belief: botBelief,
+                        publicSuspicion: rt.suspicionScores,
+                        allies: myAllies
+                    )
                     let nonAlly = votable.filter { !myAllies.contains($0.id) }
                     let pool = nonAlly.isEmpty ? votable : nonAlly
-                    let combinedScore: (String) -> Int = { pid in
-                        (rt.suspicionScores[pid] ?? 0) + (subjectiveBias[pid] ?? 0)
-                    }
-                    let topTarget = votable.max { combinedScore($0.id) < combinedScore($1.id) }
-                    let topScore = topTarget.map { combinedScore($0.id) } ?? 0
                     let choice: String
-                    if let t = topTarget, myAllies.contains(t.id), (p.isKiller || topScore >= 55 || p.bonusObjective?.kind == .betrayAlly), Int.random(in: 0..<100) < 60 {
-                        // Dramatic plastic alliance backstab!
-                        choice = t.id
-                    } else if topScore >= 28, let t = topTarget {
-                        choice = t.id
-                    } else if let randomNonAlly = pool.randomElement(), Int.random(in: 0..<100) < 65 {
+                    if let tId = pick.targetId, pick.confidence >= 0.34 {
+                        if myAllies.contains(tId) && !(p.isKiller || pick.confidence >= 0.65 || p.bonusObjective?.kind == .betrayAlly) {
+                            choice = pool.randomElement()?.id ?? "skip"
+                        } else {
+                            choice = tId
+                        }
+                    } else if let randomNonAlly = pool.randomElement(), Int.random(in: 0..<100) < 62 {
                         choice = randomNonAlly.id
                     } else {
                         choice = "skip"
@@ -359,24 +477,6 @@ public struct BotRunner: Sendable {
                 decisionCooldown[id] = 1.0
             }
         }
-    }
-
-    private func nextDoorToward(fromRoom: String, toRoom: String, map: MapDef) -> DoorDef? {
-        guard fromRoom != toRoom else { return nil }
-        var queue: [(room: String, firstDoor: DoorDef?)] = [(fromRoom, nil)]
-        var visited = Set<String>([fromRoom])
-        while !queue.isEmpty {
-            let (cur, first) = queue.removeFirst()
-            for door in map.doors where door.roomA == cur || door.roomB == cur {
-                let next = (door.roomA == cur) ? door.roomB : door.roomA
-                let stepDoor = first ?? door
-                if next == toRoom { return stepDoor }
-                if visited.insert(next).inserted {
-                    queue.append((next, stepDoor))
-                }
-            }
-        }
-        return nil
     }
 
     private func candidatesPick(from players: [PlayerView], excluding excluded: Set<String>) -> String? {

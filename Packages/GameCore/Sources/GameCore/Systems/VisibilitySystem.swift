@@ -77,6 +77,62 @@ public enum VisibilitySystem {
         return result
     }
 
+    // MARK: - Directional Vision Cone & Dynamic Door Occlusion
+
+    public static let defaultHalfConeRadians: Double = (Double.pi * 62.0) / 180.0
+    public static let defaultPeripheralRadius: Double = 68.0
+
+    /// Returns the world-space occlusion segment spanning a doorway when shut/locked.
+    public static func doorSegment(for door: DoorDef) -> Segment2D {
+        if door.isHorizontal {
+            return Segment2D(
+                a: Point2D(x: door.x - door.width * 0.5, y: door.y),
+                b: Point2D(x: door.x + door.width * 0.5, y: door.y)
+            )
+        } else {
+            return Segment2D(
+                a: Point2D(x: door.x, y: door.y - door.height * 0.5),
+                b: Point2D(x: door.x, y: door.y + door.height * 0.5)
+            )
+        }
+    }
+
+    /// Combines static room walls with currently locked doors so shut doors dynamically block sight rays.
+    public static func dynamicWallSegments(
+        staticWalls: [Segment2D],
+        doors: [DoorDef],
+        doorStates: [String: DoorState]
+    ) -> [Segment2D] {
+        var combined = staticWalls
+        for d in doors where doorStates[d.id]?.isLocked == true {
+            combined.append(doorSegment(for: d))
+        }
+        return combined
+    }
+
+    /// Computes effective sight reach along a ray angle relative to `facingAngle`:
+    /// full `maxRadius` inside the forward cone, smoothly tapering to `peripheralRadius` behind the actor.
+    public static func effectiveRange(
+        facingAngle: Double,
+        rayAngle: Double,
+        maxRadius: Double,
+        halfConeRadians: Double = defaultHalfConeRadians,
+        peripheralRadius: Double = defaultPeripheralRadius
+    ) -> Double {
+        var delta = rayAngle - facingAngle
+        while delta > Double.pi { delta -= Double.pi * 2.0 }
+        while delta < -Double.pi { delta += Double.pi * 2.0 }
+        let absDelta = abs(delta)
+        let backCap = min(maxRadius, peripheralRadius)
+        if absDelta <= halfConeRadians { return maxRadius }
+        let taperSpan = 0.42
+        if absDelta <= halfConeRadians + taperSpan {
+            let t = (absDelta - halfConeRadians) / taperSpan
+            return maxRadius + (backCap - maxRadius) * t
+        }
+        return backCap
+    }
+
     /// Returns true if line segment from `origin` to `target` is unobstructed and within `radius`.
     public static func hasLineOfSight(
         from origin: Point2D,
@@ -87,6 +143,35 @@ public enum VisibilitySystem {
         let dist = origin.distance(to: target)
         if dist > maxRadius { return false }
         if dist < 1.0 { return true }
+        for wall in walls {
+            if segmentsIntersect(origin, target, wall.a, wall.b) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Facing-aware LOS check using a wide forward vision cone and small rear blind-spot radius.
+    public static func hasLineOfSight(
+        from origin: Point2D,
+        to target: Point2D,
+        maxRadius: Double,
+        walls: [Segment2D],
+        facingAngle: Double,
+        halfConeRadians: Double = defaultHalfConeRadians,
+        peripheralRadius: Double = defaultPeripheralRadius
+    ) -> Bool {
+        let dist = origin.distance(to: target)
+        if dist < 1.0 { return true }
+        let rayAngle = atan2(target.y - origin.y, target.x - origin.x)
+        let reach = effectiveRange(
+            facingAngle: facingAngle,
+            rayAngle: rayAngle,
+            maxRadius: maxRadius,
+            halfConeRadians: halfConeRadians,
+            peripheralRadius: peripheralRadius
+        )
+        if dist > reach { return false }
         for wall in walls {
             if segmentsIntersect(origin, target, wall.a, wall.b) {
                 return false
@@ -110,6 +195,40 @@ public enum VisibilitySystem {
             let dx = cos(angle)
             let dy = sin(angle)
             var bestT = radius
+            for wall in walls {
+                if let t = raySegmentDistance(ox: origin.x, oy: origin.y, dx: dx, dy: dy, seg: wall), t < bestT {
+                    bestT = t
+                }
+            }
+            pts.append(Point2D(x: origin.x + dx * bestT, y: origin.y + dy * bestT))
+        }
+        return pts
+    }
+
+    /// Builds a directional cone + rear blind-spot visibility polygon clipped against dynamic walls/locked doors.
+    public static func computeVisibilityPolygon(
+        origin: Point2D,
+        radius: Double,
+        walls: [Segment2D],
+        rayCount: Int = 72,
+        facingAngle: Double,
+        halfConeRadians: Double = defaultHalfConeRadians,
+        peripheralRadius: Double = defaultPeripheralRadius
+    ) -> [Point2D] {
+        var pts: [Point2D] = []
+        pts.reserveCapacity(rayCount)
+        let step = (Double.pi * 2.0) / Double(rayCount)
+        for i in 0..<rayCount {
+            let angle = Double(i) * step
+            let dx = cos(angle)
+            let dy = sin(angle)
+            var bestT = effectiveRange(
+                facingAngle: facingAngle,
+                rayAngle: angle,
+                maxRadius: radius,
+                halfConeRadians: halfConeRadians,
+                peripheralRadius: peripheralRadius
+            )
             for wall in walls {
                 if let t = raySegmentDistance(ox: origin.x, oy: origin.y, dx: dx, dy: dy, seg: wall), t < bestT {
                     bestT = t

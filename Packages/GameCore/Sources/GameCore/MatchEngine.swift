@@ -71,6 +71,7 @@ public actor MatchEngine {
     private var diffusedSignals: [DiffusedSignal] = []
     private var lastDominoTime: [String: Double] = [:]
     private var dominoTriggerCount: Int = 0
+    private var activeActionChannels: [String: ActionChannelState] = [:]
     private var feedMessages: [String] = []
     private let ghostNoteTemplates: [String] = [
         "小心刚跟你擦肩的人，他袖口不干净。",
@@ -420,6 +421,15 @@ public actor MatchEngine {
 
         case .relaySignal(let signalId, let intent, let overrideRoomId):
             return handleRelaySignal(playerId: playerId, signalId: signalId, intent: intent, overrideRoomId: overrideRoomId)
+
+        case .startActionChannel(let kind, let targetCategory, let targetId):
+            return handleStartActionChannel(playerId: playerId, kind: kind, targetCategory: targetCategory, targetId: targetId)
+
+        case .cancelActionChannel:
+            return handleCancelActionChannel(playerId: playerId)
+
+        case .setFacing(let angle):
+            return handleSetFacing(playerId: playerId, angle: angle)
         }
     }
 
@@ -529,6 +539,7 @@ public actor MatchEngine {
             advancePaperPlanes(dt: dt)
             advanceDoorTugs(dt: dt)
             advanceActiveTasks(dt: dt)
+            advanceActionChannels(dt: dt)
         }
 
         switch phase {
@@ -574,6 +585,8 @@ public actor MatchEngine {
         let isOmniView = (phase == .lobby || phase == .introElectDetective || phase == .roundtable || phase == .replaySummary || recipient?.status == .dead || recipient?.status == .jailed)
         let visionRadius: Double = isBlackout ? (isLightningFlash ? 1800 : 138) : 310
         let origin = recipient.map { Point2D(x: $0.x, y: $0.y) } ?? scenario.map.roundtableAnchor
+        let dynWalls = activeWalls()
+        let viewerFacing = (isLightningFlash ? nil : recipient?.facingAngle)
 
         // Visible players
         var playerViews: [PlayerView] = []
@@ -583,9 +596,14 @@ public actor MatchEngine {
             guard let p = players[pid] else { continue }
             let isSelf = (pid == recipientId)
             let pPos = Point2D(x: p.x, y: p.y)
-            let hasLOS = isOmniView || isSelf || VisibilitySystem.hasLineOfSight(
-                from: origin, to: pPos, maxRadius: visionRadius, walls: walls
-            )
+            let hasLOS: Bool
+            if isOmniView || isSelf {
+                hasLOS = true
+            } else if let face = viewerFacing {
+                hasLOS = VisibilitySystem.hasLineOfSight(from: origin, to: pPos, maxRadius: visionRadius, walls: dynWalls, facingAngle: face)
+            } else {
+                hasLOS = VisibilitySystem.hasLineOfSight(from: origin, to: pPos, maxRadius: visionRadius, walls: dynWalls)
+            }
             let carried = items.values.filter { $0.location == .player(playerId: pid) }.map(\.id).sorted()
 
             if isBlackout && isLightningFlash && !isSelf && p.status == .alive && !isOmniView {
@@ -637,7 +655,9 @@ public actor MatchEngine {
                     traceKinds: (entityTraces[ContactTransferEngine.entityKey(category: "player", id: p.id)] ?? []).map(\.displayName),
                     focus: isSelf ? p.focus : ScarcityEngine.maxFocus,
                     crowdHeat: (phase == .roundtable) ? GroupDynamicsEngine.targetHeat(for: p.id, state: groupDynamics) : 0.0,
-                    lineageColorHex: lineageColor(for: ContactTransferEngine.entityKey(category: "player", id: p.id))
+                    lineageColorHex: lineageColor(for: ContactTransferEngine.entityKey(category: "player", id: p.id)),
+                    activeChannelProgress: (phase == .freeRoam && p.status == .alive) ? activeActionChannels[p.id]?.progress : nil,
+                    activeChannelKind: (phase == .freeRoam && p.status == .alive) ? activeActionChannels[p.id]?.kind : nil
                 ))
             } else {
                 // In roundtable/lobby we always include all players; during freeRoam keep minimal roster entry off-screen hidden
@@ -678,7 +698,9 @@ public actor MatchEngine {
                     traceKinds: [],
                     focus: ScarcityEngine.maxFocus,
                     crowdHeat: (phase == .roundtable) ? GroupDynamicsEngine.targetHeat(for: p.id, state: groupDynamics) : 0.0,
-                    lineageColorHex: nil
+                    lineageColorHex: nil,
+                    activeChannelProgress: nil,
+                    activeChannelKind: nil
                 ))
             }
         }
@@ -690,7 +712,11 @@ public actor MatchEngine {
             case .player(let pid):
                 return pid == recipientId || item.isEvidenceRevealed
             case .floor(_, let ix, let iy):
-                return isOmniView || VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: ix, y: iy), maxRadius: visionRadius, walls: walls)
+                if isOmniView { return true }
+                if let face = viewerFacing {
+                    return VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: ix, y: iy), maxRadius: visionRadius, walls: dynWalls, facingAngle: face)
+                }
+                return VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: ix, y: iy), maxRadius: visionRadius, walls: dynWalls)
             case .container(let cid):
                 guard let c = scenario.map.containers.first(where: { $0.id == cid }) else { return false }
                 return isOmniView || origin.distance(to: Point2D(x: c.x, y: c.y)) <= interactRange + 20
@@ -700,7 +726,11 @@ public actor MatchEngine {
         }.sorted { $0.id < $1.id }
 
         let visibleDecals = decals.filter { d in
-            isOmniView || VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: d.x, y: d.y), maxRadius: visionRadius, walls: walls)
+            if isOmniView { return true }
+            if let face = viewerFacing {
+                return VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: d.x, y: d.y), maxRadius: visionRadius, walls: dynWalls, facingAngle: face)
+            }
+            return VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: d.x, y: d.y), maxRadius: visionRadius, walls: dynWalls)
         }
 
         let myNotes = privateMessages.filter { $0.toPlayerId == recipientId || $0.fromPlayerId == recipientId }
@@ -804,8 +834,14 @@ public actor MatchEngine {
                 if eid == recipientId {
                     canSee = true
                 } else if let other = players[eid], other.hidingInContainerId == nil {
-                    canSee = origin.distance(to: Point2D(x: other.x, y: other.y)) <= maxTraceViewDist
-                        && VisibilitySystem.hasLineOfSight(from: origin, to: Point2D(x: other.x, y: other.y), maxRadius: maxTraceViewDist, walls: walls)
+                    let otherPos = Point2D(x: other.x, y: other.y)
+                    let losOK: Bool
+                    if let face = viewerFacing {
+                        losOK = VisibilitySystem.hasLineOfSight(from: origin, to: otherPos, maxRadius: maxTraceViewDist, walls: dynWalls, facingAngle: face)
+                    } else {
+                        losOK = VisibilitySystem.hasLineOfSight(from: origin, to: otherPos, maxRadius: maxTraceViewDist, walls: dynWalls)
+                    }
+                    canSee = origin.distance(to: otherPos) <= maxTraceViewDist && losOK
                 } else {
                     canSee = false
                 }
@@ -907,6 +943,8 @@ public actor MatchEngine {
             diffusedSignals: Array(visibleSignals),
             anchoredTargetId: (phase == .roundtable) ? groupDynamics.anchoredTargetId : nil,
             matchedLineageKeys: Array(matchedKeys).sorted(),
+            activeChannel: activeActionChannels[recipientId],
+            impossibleTransitPlayerIds: impossibleTransitPlayerIds(),
             replay: phase == .replaySummary ? lastReplay : nil,
             feedMessages: Array(feedMessages.suffix(8))
         )
@@ -1047,6 +1085,7 @@ public actor MatchEngine {
         diffusedSignals = []
         lastDominoTime = [:]
         dominoTriggerCount = 0
+        activeActionChannels.removeAll()
         matchEntropy = 10.0
         peakEntropy = 10.0
         universalContracts = []
@@ -1345,7 +1384,7 @@ public actor MatchEngine {
                 p.fakeShoeType = nil
             }
             p.lastFootprintPos = Point2D(x: p.x, y: p.y)
-        } else if p.footprintCharge > 0 && p.lastFootprintPos.distance(to: Point2D(x: p.x, y: p.y)) >= 26 {
+        } else if p.fakeFootprintCharge <= 0 && p.footprintCharge > 0 && p.lastFootprintPos.distance(to: Point2D(x: p.x, y: p.y)) >= 26 {
             let opacity = max(0.28, Double(p.footprintCharge) / 6.0)
             appendDecal(DecalRecord(
                 id: nextDecalID,
@@ -1925,15 +1964,28 @@ public actor MatchEngine {
     private func witnessingPlayers(for actor: PlayerState) -> [PlayerState] {
         var result: [PlayerState] = []
         let actorPos = Point2D(x: actor.x, y: actor.y)
+        let dynWalls = activeWalls()
         for (pid, other) in players where pid != actor.id && other.status == .alive && other.hidingInContainerId == nil {
-            let sameRoom = (other.roomId == actor.roomId)
-            let canSee = VisibilitySystem.hasLineOfSight(
-                from: Point2D(x: other.x, y: other.y),
-                to: actorPos,
-                maxRadius: isBlackout ? 125 : 260,
-                walls: walls
-            )
-            if sameRoom || canSee {
+            let otherPos = Point2D(x: other.x, y: other.y)
+            let maxSight = isBlackout ? 125.0 : 260.0
+            let canSee: Bool
+            if isLightningFlash && other.roomId == actor.roomId {
+                canSee = VisibilitySystem.hasLineOfSight(
+                    from: otherPos,
+                    to: actorPos,
+                    maxRadius: maxSight,
+                    walls: dynWalls
+                )
+            } else {
+                canSee = VisibilitySystem.hasLineOfSight(
+                    from: otherPos,
+                    to: actorPos,
+                    maxRadius: maxSight,
+                    walls: dynWalls,
+                    facingAngle: other.facingAngle
+                )
+            }
+            if canSee {
                 result.append(other)
             }
         }
@@ -2069,7 +2121,7 @@ public actor MatchEngine {
         } else {
             target = players.values
                 .filter { $0.id != playerId && $0.status == .alive && $0.hidingInContainerId == nil }
-                .filter { VisibilitySystem.hasLineOfSight(from: actorPos, to: Point2D(x: $0.x, y: $0.y), maxRadius: 260, walls: walls) }
+                .filter { VisibilitySystem.hasLineOfSight(from: actorPos, to: Point2D(x: $0.x, y: $0.y), maxRadius: 260, walls: activeWalls(), facingAngle: actor.facingAngle) }
                 .min { hypot($0.x - actor.x, $0.y - actor.y) < hypot($1.x - actor.x, $1.y - actor.y) }
         }
         guard let caught = target else {
@@ -2253,6 +2305,8 @@ public actor MatchEngine {
             actor.stats.killedRealKiller = true
         }
         target.status = .dead
+        activeActionChannels.removeValue(forKey: targetId)
+        activeActionChannels.removeValue(forKey: playerId)
         players[playerId] = actor
         players[targetId] = target
 
@@ -2309,6 +2363,7 @@ public actor MatchEngine {
             guard let p = players[playerId], p.status == .alive else { return CommandOutcome(accepted: false) }
         }
         phase = .roundtable
+        activeActionChannels.removeAll()
         groupDynamics = GroupDynamicsState()
         let rtDuration = (paceMode == .classic) ? scenario.meta.roundtableDurationSec : paceMode.roundtableDurationSec
         roundtable = RoundtableState(
@@ -2316,6 +2371,7 @@ public actor MatchEngine {
             isFinalVote: isFinalVote,
             phaseEndsAt: matchTime + rtDuration
         )
+        roundtable?.detectedConflicts = mergedConflicts()
         let callerName = players[playerId]?.displayName ?? "系统"
         announce(isFinalVote ? "天亮倒计时！最后一次圆桌庭审开始！" : "\(callerName) 摇响铜铃！全员集合圆桌对质！")
         pushFeed("圆桌庭审开始：可拍桌甩出证物、豪赌搜身或投票。")
@@ -2578,7 +2634,7 @@ public actor MatchEngine {
         if let target = players[card.targetPlayerId] {
             recordFact(subject: target, verb: .snappedPhoto, itemId: card.id, itemName: displayAct, roomId: roomIdForName(displayRoom), isForged: card.isForged && !card.stickerTorn, isPublic: true)
         }
-        rt.detectedConflicts = FactEngine.analyzePublicConflicts(facts: worldFacts, doors: scenario.map.doors, clockOffsetSec: clockOffsetSec)
+        rt.detectedConflicts = mergedConflicts()
         roundtable = rt
         announce("📸 \(actor.displayName) 拍桌甩出把柄卡：「[\(card.clockTimeText) \(displayRoom)] 撞见 \(card.targetPlayerName) \(displayAct)！」")
         recordHighlight(kind: "present", actor: actor.displayName, target: card.targetPlayerName, item: "抓现行把柄卡", x: scenario.map.roundtableAnchor.x, y: scenario.map.roundtableAnchor.y)
@@ -2649,7 +2705,7 @@ public actor MatchEngine {
             settleContractBreaches(ContractEngine.evaluateAccusationBreaches(contracts: universalContracts, accuserId: playerId, targetId: tid))
         }
         let prevConflictCount = rt.detectedConflicts.count
-        rt.detectedConflicts = FactEngine.analyzePublicConflicts(facts: worldFacts, doors: scenario.map.doors, clockOffsetSec: clockOffsetSec)
+        rt.detectedConflicts = mergedConflicts()
         if rt.detectedConflicts.count > prevConflictCount {
             applyEntropy(.conflictDetected)
         }
@@ -2974,9 +3030,7 @@ public actor MatchEngine {
         }
         players[playerId] = p
         applyTrace(kind: "fakeBlood", intensity: 0.90, sourceActorId: playerId, cat: "item", id: itemId)
-        if overApplied {
-            applyTrace(kind: "fakeBlood", intensity: 0.72, sourceActorId: playerId, cat: "player", id: playerId)
-        }
+        applyTrace(kind: "fakeBlood", intensity: overApplied ? 0.72 : 0.45, sourceActorId: playerId, cat: "player", id: playerId)
         evaluateDominoReactions(for: playerId, extraEnvTags: ["contact"], targetTags: ["fakeBlood"])
         matchEntropy = EntropyEngine.applyEvent(.forgery, to: matchEntropy)
         recordHighlight(kind: "plant", actor: p.displayName, target: "假血浆", item: item.name, x: p.x, y: p.y)
@@ -3921,6 +3975,216 @@ public actor MatchEngine {
         return CommandOutcome(accepted: true, message: "📡 信号已扩散（第 \(relayed.hopCount) 跳）")
     }
 
+    // MARK: - Dynamic LOS, Spatiotemporal Solver & Action Channeling
+
+    private func activeWalls() -> [Segment2D] {
+        VisibilitySystem.dynamicWallSegments(staticWalls: walls, doors: scenario.map.doors, doorStates: doors)
+    }
+
+    private func lockedDoorIds() -> Set<String> {
+        Set(doors.values.filter(\.isLocked).map(\.id))
+    }
+
+    private func mergedConflicts() -> [FactConflict] {
+        var conflicts = FactEngine.analyzePublicConflicts(facts: worldFacts, doors: scenario.map.doors, clockOffsetSec: clockOffsetSec)
+        let spatial = SpatiotemporalEngine.impossibleTransitConflicts(
+            facts: worldFacts,
+            map: scenario.map,
+            lockedDoorIds: lockedDoorIds(),
+            moveSpeed: moveSpeed
+        )
+        for c in spatial where !conflicts.contains(where: { $0.id == c.id }) {
+            conflicts.insert(c, at: 0)
+        }
+        return conflicts
+    }
+
+    private func impossibleTransitPlayerIds() -> [String] {
+        guard phase == .roundtable || phase == .replaySummary else { return [] }
+        let checks = SpatiotemporalEngine.evaluateTransits(
+            facts: worldFacts,
+            map: scenario.map,
+            lockedDoorIds: lockedDoorIds(),
+            moveSpeed: moveSpeed
+        )
+        return Array(Set(checks.filter(\.isImpossible).map(\.playerId))).sorted()
+    }
+
+    private func validateActionChannelStart(
+        actor: PlayerState,
+        kind: ChannelKind,
+        targetCategory: String,
+        targetId: String
+    ) -> String? {
+        switch kind {
+        case .scrubTrace:
+            guard canReachEntity(actor: actor, category: targetCategory, entityId: targetId, allowInRoundtable: false) else {
+                return "离目标太远，无法擦净表面残留"
+            }
+            let key = ContactTransferEngine.entityKey(category: targetCategory, id: targetId)
+            guard let existing = entityTraces[key], !existing.isEmpty else {
+                return "表面已经很干净了"
+            }
+            guard ScarcityEngine.spend(current: actor.focus, kind: .scrubTrace, entropy: matchEntropy) != nil else {
+                return "⚡ 专注度不足，暂时无法擦净残留"
+            }
+        case .compareLineage:
+            let partsA = targetCategory.split(separator: ":", maxSplits: 1).map(String.init)
+            let partsB = targetId.split(separator: ":", maxSplits: 1).map(String.init)
+            guard partsA.count == 2, partsB.count == 2 else {
+                return "比对目标无效"
+            }
+            guard !(partsA[0] == partsB[0] && partsA[1] == partsB[1]) else {
+                return "请选择两个不同对象进行同源比对"
+            }
+            guard canReachEntity(actor: actor, category: partsA[0], entityId: partsA[1], allowInRoundtable: false),
+                  canReachEntity(actor: actor, category: partsB[0], entityId: partsB[1], allowInRoundtable: false) else {
+                return "距离过远无法比对"
+            }
+            guard ScarcityEngine.spend(current: actor.focus, kind: .lineageCompare, entropy: matchEntropy) != nil else {
+                return "⚡ 专注度不足"
+            }
+        case .smearFakeBlood:
+            guard let item = items[targetId], item.location == .player(playerId: actor.id) else {
+                return "这件物品不在你口袋里"
+            }
+            guard !item.tags.contains("murderWeapon") else {
+                return "真凶器已经沾满真血了"
+            }
+            guard ScarcityEngine.spend(current: actor.focus, kind: .plantOrForge, entropy: matchEntropy) != nil else {
+                return "⚡ 专注度不足，暂时无法伪造假血"
+            }
+        case .plantItem:
+            guard let target = players[targetId], target.status == .alive, target.id != actor.id else {
+                return "目标无效"
+            }
+            guard let item = items[targetCategory], item.location == .player(playerId: actor.id) else {
+                return "你身上没有这件物品"
+            }
+            guard hypot(actor.x - target.x, actor.y - target.y) <= interactRange else {
+                return "离对方太远，够不着口袋"
+            }
+            guard ScarcityEngine.spend(current: actor.focus, kind: .plantOrForge, entropy: matchEntropy) != nil else {
+                return "⚡ 专注度不足，暂时无法偷塞"
+            }
+        case .tamperPolaroid:
+            guard leverageCards.contains(where: { $0.id == targetId && $0.holderId == actor.id && !$0.isTorn }) else {
+                return "拍立得照片无效或已撕毁"
+            }
+            guard ScarcityEngine.spend(current: actor.focus, kind: .plantOrForge, entropy: matchEntropy) != nil else {
+                return "⚡ 专注度不足"
+            }
+        }
+        return nil
+    }
+
+    private func handleStartActionChannel(playerId: String, kind: ChannelKind, targetCategory: String, targetId: String) -> CommandOutcome {
+        guard phase == .freeRoam, let actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false, message: "当前无法执行蓄力操作")
+        }
+        if let active = activeActionChannels[playerId],
+           active.kind == kind,
+           active.targetCategory == targetCategory,
+           active.targetId == targetId {
+            return CommandOutcome(accepted: true)
+        }
+        if let reason = validateActionChannelStart(actor: actor, kind: kind, targetCategory: targetCategory, targetId: targetId) {
+            return CommandOutcome(accepted: false, message: reason)
+        }
+        let state = ActionChannelEngine.start(
+            kind: kind,
+            targetCategory: targetCategory,
+            targetId: targetId,
+            x: actor.x,
+            y: actor.y,
+            urgency: actor.urgency,
+            focus: actor.focus,
+            entropy: matchEntropy,
+            now: matchTime
+        )
+        activeActionChannels[playerId] = state
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleSetFacing(playerId: String, angle: Double) -> CommandOutcome {
+        guard phase == .freeRoam, var actor = players[playerId], actor.status == .alive else {
+            return CommandOutcome(accepted: false)
+        }
+        guard angle.isFinite else { return CommandOutcome(accepted: false) }
+        actor.facingAngle = angle
+        players[playerId] = actor
+        return CommandOutcome(accepted: true)
+    }
+
+    private func handleCancelActionChannel(playerId: String) -> CommandOutcome {
+        guard let existing = activeActionChannels.removeValue(forKey: playerId), let actor = players[playerId] else {
+            return CommandOutcome(accepted: false)
+        }
+        let outcome = ActionChannelEngine.evaluateInterrupt(for: existing, urgency: actor.urgency)
+        applyChannelInterrupt(playerId: playerId, channel: existing, outcome: outcome)
+        return CommandOutcome(accepted: true)
+    }
+
+    private func applyChannelInterrupt(playerId: String, channel: ActionChannelState, outcome: ChannelInterruptOutcome) {
+        guard var actor = players[playerId] else { return }
+        actor.stress = min(100.0, actor.stress + outcome.stressDelta)
+        players[playerId] = actor
+        if outcome.emitsNoise {
+            emitSoundRipple(x: actor.x, y: actor.y, label: outcome.soundLabel, radius: outcome.noiseRadius, colorHex: "#FFAB91", duration: 1.3)
+        }
+        if outcome.leavesResidue {
+            let residueKind: String = (channel.kind == .smearFakeBlood) ? "fakeBlood" : "smudge"
+            applyTrace(kind: residueKind, intensity: 0.42, sourceActorId: playerId, cat: "player", id: playerId)
+        }
+    }
+
+    private func advanceActionChannels(dt: Double) {
+        guard !activeActionChannels.isEmpty else { return }
+        var toRemove: [String] = []
+        var completed: [(String, ActionChannelState)] = []
+        var interrupted: [(String, ActionChannelState, ChannelInterruptOutcome)] = []
+        for (pid, ch) in activeActionChannels {
+            guard let actor = players[pid], actor.status == .alive else {
+                toRemove.append(pid)
+                continue
+            }
+            let movedFar = hypot(actor.x - ch.targetX, actor.y - ch.targetY) > 22.0
+            let stepped = ActionChannelEngine.step(ch, dt: dt, actorMovedFar: movedFar, urgency: actor.urgency)
+            if let outcome = stepped.interrupt {
+                interrupted.append((pid, ch, outcome))
+                toRemove.append(pid)
+            } else if stepped.completed {
+                completed.append((pid, stepped.state))
+                toRemove.append(pid)
+            } else {
+                activeActionChannels[pid] = stepped.state
+            }
+        }
+        for pid in toRemove { activeActionChannels.removeValue(forKey: pid) }
+        for (pid, ch, outcome) in interrupted {
+            applyChannelInterrupt(playerId: pid, channel: ch, outcome: outcome)
+        }
+        for (pid, ch) in completed {
+            switch ch.kind {
+            case .scrubTrace:
+                _ = handleScrubEntityTraces(playerId: pid, category: ch.targetCategory, entityId: ch.targetId)
+            case .compareLineage:
+                let partsA = ch.targetCategory.split(separator: ":", maxSplits: 1).map(String.init)
+                let partsB = ch.targetId.split(separator: ":", maxSplits: 1).map(String.init)
+                if partsA.count == 2, partsB.count == 2 {
+                    _ = handleCompareLineage(playerId: pid, catA: partsA[0], idA: partsA[1], catB: partsB[0], idB: partsB[1])
+                }
+            case .smearFakeBlood:
+                let over = (ch.targetCategory == "over")
+                _ = handleSmearFakeBlood(playerId: pid, itemId: ch.targetId, overApplied: over)
+            case .plantItem:
+                _ = handlePlantOnPlayer(playerId: pid, itemId: ch.targetCategory, targetId: ch.targetId)
+            case .tamperPolaroid:
+                _ = handleTamperPolaroid(playerId: pid, cardId: ch.targetId, fakeRoomName: ch.targetCategory.isEmpty ? nil : ch.targetCategory, fakeActLabel: nil, offsetX: 0, offsetY: 0, rotation: 0)
+            }
+        }
+    }
+
     private func entityWorldPosition(category: String, entityId: String) -> Point2D? {
         switch category {
         case "player":
@@ -4342,9 +4606,10 @@ public actor MatchEngine {
             return CommandOutcome(accepted: false, message: "胶卷显影中（6秒冷却）")
         }
         let actorPos = Point2D(x: actor.x, y: actor.y)
+        let aimAngle = atan2(worldY - actor.y, worldX - actor.x)
         let candidate = players.values
             .filter { $0.id != playerId && $0.status == .alive && $0.hidingInContainerId == nil }
-            .filter { VisibilitySystem.hasLineOfSight(from: actorPos, to: Point2D(x: $0.x, y: $0.y), maxRadius: 340, walls: walls) }
+            .filter { VisibilitySystem.hasLineOfSight(from: actorPos, to: Point2D(x: $0.x, y: $0.y), maxRadius: 340, walls: activeWalls(), facingAngle: aimAngle) }
             .min { hypot($0.x - worldX, $0.y - worldY) < hypot($1.x - worldX, $1.y - worldY) }
 
         guard let caught = candidate else {
@@ -4622,6 +4887,7 @@ public actor MatchEngine {
             causalSummary: causalSummary
         )
         roundtable = nil
+        activeActionChannels.removeAll()
         phase = .replaySummary
         announce("结局达成：【\(ending.title)】—— 警方双线清算与 20 倍速快闪回放开始！")
     }

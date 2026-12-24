@@ -41,12 +41,9 @@ struct RoundtableCanvasView: View {
     @State private var showLinkFlash: Bool = false
     @State private var lastSeenRedemptionSeq: Int = 0
     @State private var showRedemptionFlash: Bool = false
-    @State private var showObservedFacts: Bool = false
-    @State private var showContractComposer: Bool = false
-    @State private var contractCounterpartyId: String = ""
-    @State private var contractStakeItemId: String = ""
-    @State private var contractConditionKind: String = "voteFor"
-    @State private var contractTargetId: String = ""
+    @State private var echoPulseUntil: Date = .distantPast
+    @State private var contractSeatId: String? = nil
+    @State private var contractStakeIndex: Int = 0
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -135,6 +132,11 @@ struct RoundtableCanvasView: View {
                     signalOrbsOverlay(center: tableCenter, rx: seatRx * 0.56, ry: seatRy * 0.52)
                 }
 
+                // Diegetic Observation Memory Arcs from felt rim directly to matching suspect seats (zero text drawer!)
+                if !snapshot.observedFacts.isEmpty {
+                    observedEchoOverlay(seatPoints: seatPoints, center: tableCenter, rx: seatRx * 0.44, ry: seatRy * 0.42)
+                }
+
                 // Seated Pixel Portraits Around the Oval Table
                 ForEach(Array(snapshot.players.enumerated()), id: \.element.id) { idx, p in
                     let pt = seatPoints[idx]
@@ -152,18 +154,12 @@ struct RoundtableCanvasView: View {
                     .padding(.horizontal, 16)
                 }
 
-                // Top-Right Court Panels: Incoming Contracts, Observed Facts & Contract Composer
+                // Top-Right Court Incoming Contracts (compact icon badges only, zero forms!)
                 VStack {
                     HStack {
                         Spacer()
                         VStack(alignment: .trailing, spacing: 6) {
                             roundtableIncomingContracts
-                            if showObservedFacts {
-                                roundtableObservedFactsCard
-                            }
-                            if showContractComposer, let me {
-                                roundtableContractComposer(me: me)
-                            }
                         }
                     }
                     .padding(.top, 56)
@@ -363,30 +359,28 @@ struct RoundtableCanvasView: View {
                 .background(snapshot.entropyPhase == .meltdown ? Color.red.opacity(0.42) : (snapshot.entropyPhase == .volatile ? Color.orange.opacity(0.32) : Color.white.opacity(0.10)))
                 .foregroundColor(snapshot.entropyPhase == .meltdown ? .yellow : .white)
                 .cornerRadius(5)
-            Button {
-                showObservedFacts.toggle()
-                if showObservedFacts { showContractComposer = false }
-            } label: {
-                Text("👁 见闻(\(snapshot.observedFacts.count))")
-            }
-            .buttonStyle(.bordered)
-            .font(.caption2.bold())
-            if let me, me.status == .alive {
-                let pendingCount = snapshot.contracts.filter { $0.counterpartyId == me.id && $0.status == .proposed }.count
+            if !snapshot.observedFacts.isEmpty {
                 Button {
-                    showContractComposer.toggle()
-                    if showContractComposer {
-                        showObservedFacts = false
-                        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
-                        if contractCounterpartyId.isEmpty, let first = others.first { contractCounterpartyId = first.id }
-                        if contractTargetId.isEmpty, let first = others.first { contractTargetId = first.id }
-                    }
+                    echoPulseUntil = Date().addingTimeInterval(2.6)
+                    SoundManager.shared.play(.click, volume: 0.45)
                 } label: {
-                    Text(pendingCount > 0 ? "📜 契约(\(pendingCount))" : "📜 契约")
+                    Text("👁\(snapshot.observedFacts.count)")
                 }
                 .buttonStyle(.bordered)
-                .tint(.cyan)
+                .tint(.indigo)
                 .font(.caption2.bold())
+            }
+            if let me, me.status == .alive {
+                let pendingCount = snapshot.contracts.filter { $0.counterpartyId == me.id && $0.status == .proposed }.count
+                if pendingCount > 0 {
+                    Text("📜\(pendingCount)")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.cyan.opacity(0.32))
+                        .foregroundColor(.cyan)
+                        .cornerRadius(5)
+                }
             }
             Button { sound.toggleEnabled() } label: {
                 Image(systemName: sound.isEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
@@ -408,28 +402,37 @@ struct RoundtableCanvasView: View {
     private var roundtableIncomingContracts: some View {
         let pending = snapshot.contracts.filter { $0.counterpartyId == session.localPlayerId && $0.status == .proposed }
         ForEach(pending) { contract in
-            VStack(alignment: .leading, spacing: 4) {
-                Text("📜 \(contract.proposerName) 抵押契约（\(contract.collateralSummary)）")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.cyan)
-                Text(contract.condition.summary)
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.yellow)
-                HStack(spacing: 6) {
-                    Button("签署生效") {
-                        session.send(.respondContract(contractId: contract.id, accept: true))
-                    }
-                    .font(.caption2.bold())
-                    .buttonStyle(.borderedProminent)
-                    .tint(.cyan)
-                    Button("拒") {
-                        session.send(.respondContract(contractId: contract.id, accept: false))
-                    }
-                    .font(.caption2)
-                    .buttonStyle(.bordered)
+            let stakeIcon: String = {
+                switch contract.collateral {
+                case .credibilityStar: return "★"
+                case .item: return "📦"
                 }
+            }()
+            let condIcon: String = {
+                switch contract.condition {
+                case .voteFor: return "🗳"
+                case .doNotAccuse: return "🛡"
+                case .doNotObject: return "🤐"
+                }
+            }()
+            HStack(spacing: 6) {
+                Text("📜 \(contract.proposerName) \(stakeIcon)→\(condIcon)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(.cyan)
+                Button("✓") {
+                    session.send(.respondContract(contractId: contract.id, accept: true))
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                Button("×") {
+                    session.send(.respondContract(contractId: contract.id, accept: false))
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.bordered)
             }
-            .padding(8)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
             .background(Color(red: 0.05, green: 0.12, blue: 0.20).opacity(0.95))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.4))
             .cornerRadius(8)
@@ -437,116 +440,51 @@ struct RoundtableCanvasView: View {
     }
 
     @ViewBuilder
-    private var roundtableObservedFactsCard: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("👁 我的主观见闻")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.indigo)
-                Spacer()
-                Button("×") { showObservedFacts = false }
-                    .font(.caption.bold())
-                    .buttonStyle(.plain)
-                    .foregroundColor(.gray)
-            }
-            if snapshot.observedFacts.isEmpty {
-                Text("暂未察觉到关键动静。")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.gray)
-            } else {
-                ForEach(snapshot.observedFacts.reversed()) { obs in
-                    HStack(spacing: 4) {
-                        Text(obs.isBlurred ? "🌫" : "👁").font(.system(size: 9.5))
-                        Text("[\(formatRTClock(obs.approxClockSec))] \(obs.subjectLabel)在\(obs.roomLabel)\(obs.verbLabel)")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(obs.isBlurred ? .gray : .white)
-                            .lineLimit(2)
-                        Spacer()
-                        Text("\(Int((obs.confidence * 100).rounded()))%")
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(obs.confidence >= 0.7 ? .mint : (obs.confidence >= 0.45 ? .yellow : .pink))
-                    }
+    private func observedEchoOverlay(seatPoints: [CGPoint], center: CGPoint, rx: CGFloat, ry: CGFloat) -> some View {
+        let obsList = Array(snapshot.observedFacts.suffix(8))
+        let isBoosted = Date() < echoPulseUntil
+        let pipPts = obsList.enumerated().map { idx, _ -> CGPoint in
+            let angle = (Double(idx) / Double(max(1, obsList.count))) * (Double.pi * 2) - Double.pi * 0.25
+            return CGPoint(x: center.x + CGFloat(cos(angle)) * rx, y: center.y + CGFloat(sin(angle)) * ry)
+        }
+        ZStack {
+            Canvas { ctx, _ in
+                for (obsIdx, obs) in obsList.enumerated() {
+                    let pipPt = pipPts[obsIdx]
+                    let matchingIdx = snapshot.players.firstIndex(where: { p in
+                        let rName = scenario.meta.roles.first(where: { $0.id == p.roleId })?.name
+                        return obs.subjectLabel == p.displayName || (rName != nil && obs.subjectLabel == rName)
+                    })
+                    guard let targetIdx = matchingIdx, targetIdx < seatPoints.count else { continue }
+                    let seatPt = seatPoints[targetIdx]
+                    var path = Path()
+                    path.move(to: pipPt)
+                    path.addQuadCurve(to: seatPt, control: center)
+                    let baseAlpha = max(0.24, min(0.85, obs.confidence * (isBoosted ? 1.35 : 0.78)))
+                    let strokeColor = (obs.isBlurred ? Color.indigo : (obs.confidence >= 0.7 ? Color.mint : Color.yellow)).opacity(baseAlpha)
+                    ctx.stroke(
+                        path,
+                        with: .color(strokeColor),
+                        style: StrokeStyle(lineWidth: isBoosted ? 2.4 : 1.5, lineCap: .round, dash: obs.isBlurred ? [4, 5] : [])
+                    )
                 }
+            }
+            .allowsHitTesting(false)
+
+            ForEach(Array(obsList.enumerated()), id: \.element.id) { idx, obs in
+                let alpha = max(0.32, min(1.0, obs.confidence * (isBoosted ? 1.4 : 0.9)))
+                let glowColor: Color = obs.isBlurred ? .indigo : (obs.confidence >= 0.7 ? .mint : .yellow)
+                Text(obs.isBlurred ? "🌫" : "👁")
+                    .font(.system(size: isBoosted ? 12 : 9.5))
+                    .frame(width: isBoosted ? 22 : 17, height: isBoosted ? 22 : 17)
+                    .background(Circle().fill(Color.black.opacity(0.68)))
+                    .overlay(Circle().stroke(glowColor.opacity(alpha), style: StrokeStyle(lineWidth: isBoosted ? 1.8 : 1.2, dash: obs.isBlurred ? [3, 3] : [])))
+                    .shadow(color: glowColor.opacity(alpha * 0.8), radius: isBoosted ? 7 : 3)
+                    .opacity(alpha)
+                    .position(pipPts[idx])
+                    .allowsHitTesting(false)
             }
         }
-        .frame(width: 280)
-        .padding(8)
-        .background(Color(red: 0.06, green: 0.07, blue: 0.14).opacity(0.95))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.8), lineWidth: 1.2))
-        .cornerRadius(8)
-    }
-
-    @ViewBuilder
-    private func roundtableContractComposer(me: PlayerView) -> some View {
-        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
-        let myCarried = snapshot.items.filter { $0.location == .player(playerId: me.id) }
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("📜 当庭发起契约")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(.cyan)
-                Spacer()
-                Button("×") { showContractComposer = false }
-                    .font(.caption.bold())
-                    .buttonStyle(.plain)
-                    .foregroundColor(.gray)
-            }
-            if others.isEmpty {
-                Text("暂无可签约对象。")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.gray)
-            } else {
-                HStack(spacing: 4) {
-                    Text("对象:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractCounterpartyId) {
-                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                HStack(spacing: 4) {
-                    Text("抵押:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractStakeItemId) {
-                        Text("1★ 信用").tag("")
-                        ForEach(myCarried) { it in Text(it.name).tag(it.id) }
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                HStack(spacing: 4) {
-                    Text("承诺:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractConditionKind) {
-                        Text("投票给目标").tag("voteFor")
-                        Text("不指控目标").tag("doNotAccuse")
-                        Text("不反对目标").tag("doNotObject")
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                HStack(spacing: 4) {
-                    Text("目标:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractTargetId) {
-                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                Button("当庭发出") {
-                    let partner = contractCounterpartyId.isEmpty ? (others.first?.id ?? "") : contractCounterpartyId
-                    let target = contractTargetId.isEmpty ? partner : contractTargetId
-                    let stake: String? = contractStakeItemId.isEmpty ? nil : contractStakeItemId
-                    session.send(.proposeContract(counterpartyId: partner, stakeItemId: stake, conditionKind: contractConditionKind, targetPlayerId: target))
-                    showContractComposer = false
-                }
-                .font(.caption2.bold())
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
-            }
-        }
-        .frame(width: 248)
-        .padding(8)
-        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
-        .cornerRadius(8)
-    }
-
-    private func formatRTClock(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
-        let mins = (total / 60) % 60
-        let secs = total % 60
-        return String(format: "%02d:%02d", mins, secs)
     }
 
     private func compactBanner(_ text: String, bg: Color, stroke: Color) -> some View {
@@ -636,7 +574,8 @@ struct RoundtableCanvasView: View {
         let expr: PortraitExpression = p.stains.contains(.clownNose) ? .clown : ((suspicion >= 50 || voteCount >= 2) ? .sweating : .normal)
         let isAnchored = (snapshot.anchoredTargetId == p.id)
         let hasCrowdHeat = p.crowdHeat > 0.15 || isAnchored
-        let ringColor: Color = isHovered ? .yellow : (isSpeaking ? .green : (isAnchored ? .red : (hasCrowdHeat ? .orange : (suspicion >= 70 ? .red : (isSelected ? .orange : .white.opacity(0.25))))))
+        let hasImpossibleTransit = snapshot.impossibleTransitPlayerIds.contains(p.id)
+        let ringColor: Color = isHovered ? .yellow : (hasImpossibleTransit ? .red : (isSpeaking ? .green : (isAnchored ? .red : (hasCrowdHeat ? .orange : (suspicion >= 70 ? .red : (isSelected ? .orange : .white.opacity(0.25)))))))
         let silenced = me?.silencedAgainstPlayerIds.contains(p.id) == true
         let focusRatio = max(0.0, min(1.0, p.focus / ScarcityEngine.maxFocus))
         let litFocusPips = Int((focusRatio * 3.0).rounded(.up))
@@ -651,9 +590,16 @@ struct RoundtableCanvasView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8)
-                                .stroke(ringColor, lineWidth: isHovered ? 3.5 : (isAnchored ? 3.0 : (hasCrowdHeat ? 2.5 : 2.0)))
+                                .stroke(ringColor, style: StrokeStyle(lineWidth: isHovered ? 3.5 : (hasImpossibleTransit ? 2.8 : (isAnchored ? 3.0 : (hasCrowdHeat ? 2.5 : 2.0))), dash: hasImpossibleTransit ? [5, 3] : []))
                         )
-                        .shadow(color: hasCrowdHeat ? (isAnchored ? .red.opacity(0.65) : .orange.opacity(0.45 * p.crowdHeat)) : .clear, radius: isAnchored ? 10 : 6)
+                        .shadow(color: hasImpossibleTransit ? .red.opacity(0.75) : (hasCrowdHeat ? (isAnchored ? .red.opacity(0.65) : .orange.opacity(0.45 * p.crowdHeat)) : .clear), radius: hasImpossibleTransit ? 9 : (isAnchored ? 10 : 6))
+                }
+                if hasImpossibleTransit {
+                    Text("⚡️")
+                        .font(.system(size: 10))
+                        .padding(2)
+                        .background(Circle().fill(Color.red.opacity(0.92)))
+                        .offset(x: -44, y: -6)
                 }
                 if voteCount > 0 {
                     Text("\(voteCount)票")
@@ -745,6 +691,18 @@ struct RoundtableCanvasView: View {
                     }
                     .font(.system(size: 8.5))
                     .buttonStyle(.bordered)
+                    if p.id != me?.id {
+                        Button("📜") {
+                            contractSeatId = (contractSeatId == p.id) ? nil : p.id
+                            SoundManager.shared.play(.click, volume: 0.5)
+                        }
+                        .font(.system(size: 8.5))
+                        .buttonStyle(.bordered)
+                        .tint(.cyan)
+                    }
+                }
+                if contractSeatId == p.id, p.id != me?.id {
+                    contractOfferChips(for: p)
                 }
             } else {
                 Text(p.status == .jailed ? "⛓禁闭" : "👻已故")
@@ -761,6 +719,72 @@ struct RoundtableCanvasView: View {
         .cornerRadius(10)
         .scaleEffect(isHovered ? 1.12 : 1.0)
         .onTapGesture { selectedSuspectId = p.id }
+    }
+
+    private func hottestOtherPlayerId(excluding ids: Set<String>) -> String? {
+        var bestId: String?
+        var bestScore = Int.min
+        for player in snapshot.players where player.status == .alive && !ids.contains(player.id) {
+            let score = (snapshot.anchoredTargetId == player.id ? 1000 : 0) + (snapshot.roundtable?.suspicionScores[player.id] ?? 0)
+            if score > bestScore {
+                bestScore = score
+                bestId = player.id
+            }
+        }
+        return bestId
+    }
+
+    private func contractOfferChips(for p: PlayerView) -> some View {
+        let myId = me?.id ?? ""
+        let myCarried = snapshot.items.filter { $0.location == .player(playerId: myId) }
+        let stakeCount = myCarried.count + 1
+        let safeIdx = stakeCount > 0 ? (contractStakeIndex % stakeCount) : 0
+        let stakeItem: EvidenceItem? = (safeIdx > 0 && safeIdx - 1 < myCarried.count) ? myCarried[safeIdx - 1] : nil
+        let selectedOther = (selectedSuspectId != nil && selectedSuspectId != myId && selectedSuspectId != p.id)
+            ? snapshot.players.first(where: { $0.id == selectedSuspectId && $0.status == .alive })?.id
+            : nil
+        let thirdParty = hottestOtherPlayerId(excluding: [myId, p.id])
+        return HStack(spacing: 4) {
+            Button {
+                contractStakeIndex = (contractStakeIndex + 1) % max(1, stakeCount)
+            } label: {
+                Text(stakeItem == nil ? "★" : "📦")
+                    .font(.system(size: 10))
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(Color.yellow.opacity(0.24)))
+                    .overlay(Circle().stroke(Color.yellow.opacity(0.85), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            ForEach([("voteFor", "🗳"), ("doNotAccuse", "🛡"), ("doNotObject", "🤐")], id: \.0) { kind, icon in
+                let conditionTargetId = (kind == "voteFor") ? (selectedOther ?? thirdParty ?? p.id) : p.id
+                Button {
+                    session.send(.proposeContract(
+                        counterpartyId: p.id,
+                        stakeItemId: stakeItem?.id,
+                        conditionKind: kind,
+                        targetPlayerId: conditionTargetId
+                    ))
+                    SoundManager.shared.play(.click, volume: 0.72)
+                    contractSeatId = nil
+                } label: {
+                    Text(icon)
+                        .font(.system(size: 11))
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.cyan.opacity(0.24)))
+                        .overlay(Circle().stroke(Color.cyan.opacity(0.9), lineWidth: 1.2))
+                }
+                .buttonStyle(.plain)
+            }
+            Button("×") { contractSeatId = nil }
+                .font(.system(size: 10, weight: .bold))
+                .buttonStyle(.plain)
+                .foregroundColor(.gray)
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 3)
+        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
+        .overlay(Capsule().stroke(Color.cyan.opacity(0.85), lineWidth: 1.1))
+        .clipShape(Capsule())
     }
 
     @ViewBuilder

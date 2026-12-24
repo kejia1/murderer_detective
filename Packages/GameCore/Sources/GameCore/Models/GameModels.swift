@@ -880,6 +880,8 @@ public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
     public let focus: Double
     public let crowdHeat: Double
     public let lineageColorHex: String?
+    public let activeChannelProgress: Double?
+    public let activeChannelKind: ChannelKind?
 }
 
 public struct ObjectiveRevealEntry: Codable, Sendable, Identifiable, Equatable {
@@ -1088,6 +1090,8 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let diffusedSignals: [DiffusedSignal]
     public let anchoredTargetId: String?
     public let matchedLineageKeys: [String]
+    public let activeChannel: ActionChannelState?
+    public let impossibleTransitPlayerIds: [String]
     public let replay: ReplayLog?
     public let feedMessages: [String]
 }
@@ -1161,5 +1165,8 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case scrubEntityTraces(category: String, entityId: String)
     case compareLineage(catA: String, idA: String, catB: String, idB: String)
     case relaySignal(signalId: String, intent: DiffusionIntent, overrideRoomId: String?)
+    case startActionChannel(kind: ChannelKind, targetCategory: String, targetId: String)
+    case cancelActionChannel
+    case setFacing(angle: Double)
     case returnToLobby
 }

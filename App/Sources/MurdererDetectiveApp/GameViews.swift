@@ -56,7 +56,10 @@ struct SpriteKitWorldView: NSViewRepresentable {
     let onClickTakeFromContainer: (String, String) -> Void
     let onClickDoor: (String, Bool) -> Void
     let onClickFixture: (FixtureDef) -> Void
+    let onInspectTraces: (String, String) -> Void
+    let onScrubTraces: (String, String) -> Void
     let onCompareLineage: (String, String, String, String) -> Void
+    let onSetFacing: (Double) -> Void
 
     func makeNSView(context: Context) -> FocusableSKView {
         let view = FocusableSKView()
@@ -104,7 +107,10 @@ struct SpriteKitWorldView: NSViewRepresentable {
         scene.onClickTakeFromContainer = onClickTakeFromContainer
         scene.onClickDoor = onClickDoor
         scene.onClickFixture = onClickFixture
+        scene.onInspectTraces = onInspectTraces
+        scene.onScrubTraces = onScrubTraces
         scene.onCompareLineage = onCompareLineage
+        scene.onSetFacing = onSetFacing
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -330,13 +336,8 @@ struct GameContainerView: View {
     @State private var isViewfinderOn: Bool = false
     @State private var draggingPocketItem: EvidenceItem? = nil
     @State private var pocketDragLocation: CGPoint = .zero
-    @State private var showObservedFacts: Bool = false
-    @State private var showTracePanel: Bool = false
-    @State private var showContractComposer: Bool = false
-    @State private var contractCounterpartyId: String = ""
-    @State private var contractStakeItemId: String = ""
-    @State private var contractConditionKind: String = "voteFor"
-    @State private var contractTargetId: String = ""
+    @State private var showContractDial: Bool = false
+    @State private var contractStakeIndex: Int = 0
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -448,9 +449,9 @@ struct GameContainerView: View {
 
                     if !me.traceKinds.isEmpty {
                         Button {
-                            session.send(.scrubEntityTraces(category: "player", entityId: me.id))
+                            session.send(.startActionChannel(kind: .scrubTrace, targetCategory: "player", targetId: me.id))
                         } label: {
-                            Text("🧬 \(me.traceKinds.joined(separator: "·")) 擦净")
+                            Text("🧼\(me.traceKinds.count)")
                                 .font(.system(.caption2, design: .monospaced).bold())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
@@ -461,51 +462,29 @@ struct GameContainerView: View {
                         .buttonStyle(.plain)
                     }
 
-                    Button {
-                        showObservedFacts.toggle()
-                        if showObservedFacts { showTracePanel = false; showContractComposer = false }
-                    } label: {
-                        Text("👁 见闻(\(snapshot.observedFacts.count))")
-                            .font(.system(.caption2, design: .monospaced).bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(showObservedFacts ? Color.indigo.opacity(0.55) : Color.white.opacity(0.12))
-                            .foregroundColor(.white)
-                            .cornerRadius(5)
-                    }
-                    .buttonStyle(.plain)
-
-                    if !snapshot.traceSummaryByKey.isEmpty {
+                    if !snapshot.observedFacts.isEmpty {
                         Button {
-                            showTracePanel.toggle()
-                            if showTracePanel { showObservedFacts = false; showContractComposer = false }
+                            sceneHolder.scene?.pulseMemoryEchoes()
                         } label: {
-                            Text("🔎 痕(\(snapshot.traceSummaryByKey.count))")
+                            Text("👁\(snapshot.observedFacts.count)")
                                 .font(.system(.caption2, design: .monospaced).bold())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
-                                .background(showTracePanel ? Color.red.opacity(0.45) : Color.white.opacity(0.12))
-                                .foregroundColor(.pink)
+                                .background(Color.indigo.opacity(0.28))
+                                .foregroundColor(.white)
                                 .cornerRadius(5)
                         }
                         .buttonStyle(.plain)
                     }
 
                     Button {
-                        showContractComposer.toggle()
-                        if showContractComposer {
-                            showObservedFacts = false
-                            showTracePanel = false
-                            let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
-                            if contractCounterpartyId.isEmpty, let first = others.first { contractCounterpartyId = first.id }
-                            if contractTargetId.isEmpty, let first = others.first { contractTargetId = first.id }
-                        }
+                        showContractDial.toggle()
                     } label: {
-                        Text("📜 契约")
+                        Text("📜")
                             .font(.system(.caption2, design: .monospaced).bold())
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
-                            .background(showContractComposer ? Color.cyan.opacity(0.45) : Color.cyan.opacity(0.20))
+                            .background(showContractDial ? Color.cyan.opacity(0.45) : Color.cyan.opacity(0.20))
                             .foregroundColor(.cyan)
                             .cornerRadius(5)
                     }
@@ -588,7 +567,11 @@ struct GameContainerView: View {
                         onRingBell: { session.send(.ringBell) },
                         onCancelTask: {
                             showTaskMiniGame = false
-                            session.send(.cancelTask)
+                            if snapshot.activeChannel != nil {
+                                session.send(.cancelActionChannel)
+                            } else {
+                                session.send(.cancelTask)
+                            }
                         },
                         onToggleMic: { voice.toggleMic() },
                         onSnapPhoto: { session.send(.snapPhoto(targetPlayerId: nil)) },
@@ -625,8 +608,21 @@ struct GameContainerView: View {
                                 session.send(.swapShoes(fixtureId: f.id))
                             }
                         },
+                        onInspectTraces: { cat, eid in
+                            session.send(.inspectEntityTraces(category: cat, entityId: eid))
+                        },
+                        onScrubTraces: { cat, eid in
+                            session.send(.startActionChannel(kind: .scrubTrace, targetCategory: cat, targetId: eid))
+                        },
                         onCompareLineage: { catA, idA, catB, idB in
-                            session.send(.compareLineage(catA: catA, idA: idA, catB: catB, idB: idB))
+                            if snapshot.phase == .freeRoam {
+                                session.send(.startActionChannel(kind: .compareLineage, targetCategory: "\(catA):\(idA)", targetId: "\(catB):\(idB)"))
+                            } else {
+                                session.send(.compareLineage(catA: catA, idA: idA, catB: catB, idB: idB))
+                            }
+                        },
+                        onSetFacing: { angle in
+                            session.send(.setFacing(angle: angle))
                         }
                     )
 
@@ -671,14 +667,8 @@ struct GameContainerView: View {
                             Spacer()
                             VStack(alignment: .trailing, spacing: 6) {
                                 compactIncomingAlerts
-                                if showObservedFacts {
-                                    observedFactsCard
-                                }
-                                if showTracePanel {
-                                    entityTracePanelCard
-                                }
-                                if showContractComposer, let me {
-                                    contractComposerCard(me: me)
+                                if showContractDial, let me {
+                                    compactContractDial(me: me)
                                 }
                             }
                         }
@@ -769,7 +759,7 @@ struct GameContainerView: View {
                         FakeBloodWorkbenchView(
                             item: item,
                             onFinish: { overApplied in
-                                session.send(.smearFakeBlood(itemId: item.id, overApplied: overApplied))
+                                session.send(.startActionChannel(kind: .smearFakeBlood, targetCategory: overApplied ? "over" : "clean", targetId: item.id))
                                 smearBloodItem = nil
                             },
                             onCancel: { smearBloodItem = nil }
@@ -1133,28 +1123,37 @@ struct GameContainerView: View {
 
         VStack(alignment: .trailing, spacing: 6) {
             ForEach(pendingContracts) { contract in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("📜 \(contract.proposerName) 抵押契约（\(contract.collateralSummary)）")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.cyan)
-                    Text(contract.condition.summary)
-                        .font(.system(size: 9.5))
-                        .foregroundColor(.yellow)
-                    HStack(spacing: 6) {
-                        Button("签署生效") {
-                            session.send(.respondContract(contractId: contract.id, accept: true))
-                        }
-                        .font(.caption2.bold())
-                        .buttonStyle(.borderedProminent)
-                        .tint(.cyan)
-                        Button("拒") {
-                            session.send(.respondContract(contractId: contract.id, accept: false))
-                        }
-                        .font(.caption2)
-                        .buttonStyle(.bordered)
+                let stakeIcon: String = {
+                    switch contract.collateral {
+                    case .credibilityStar: return "★"
+                    case .item: return "📦"
                     }
+                }()
+                let condIcon: String = {
+                    switch contract.condition {
+                    case .voteFor: return "🗳"
+                    case .doNotAccuse: return "🛡"
+                    case .doNotObject: return "🤐"
+                    }
+                }()
+                HStack(spacing: 6) {
+                    Text("📜 \(contract.proposerName) \(stakeIcon)→\(condIcon)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                    Button("✓") {
+                        session.send(.respondContract(contractId: contract.id, accept: true))
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.borderedProminent)
+                    .tint(.cyan)
+                    Button("×") {
+                        session.send(.respondContract(contractId: contract.id, accept: false))
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
                 }
-                .padding(8)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
                 .background(Color(red: 0.05, green: 0.12, blue: 0.20).opacity(0.92))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.8), lineWidth: 1.5))
                 .cornerRadius(8)
@@ -1229,166 +1228,67 @@ struct GameContainerView: View {
     }
 
     @ViewBuilder
-    private var observedFactsCard: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("👁 主观见闻（受距离/遮挡/压力/熵值失真）")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.indigo)
-                Spacer()
-                Button("×") { showObservedFacts = false }
+    private func compactContractDial(me: PlayerView) -> some View {
+        let nearest = snapshot.players
+            .filter { $0.id != me.id && $0.status == .alive && $0.x >= 0 }
+            .min(by: { hypot($0.x - me.x, $0.y - me.y) < hypot($1.x - me.x, $1.y - me.y) })
+        let stakeCount = myItems.count + 1
+        let safeIdx = stakeCount > 0 ? (contractStakeIndex % stakeCount) : 0
+        let stakeItem: EvidenceItem? = (safeIdx > 0 && safeIdx - 1 < myItems.count) ? myItems[safeIdx - 1] : nil
+        if let target = nearest {
+            HStack(spacing: 6) {
+                Text(target.displayName)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Button {
+                    contractStakeIndex = (contractStakeIndex + 1) % max(1, stakeCount)
+                } label: {
+                    Text(stakeItem == nil ? "★" : "📦")
+                        .font(.system(size: 12))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.yellow.opacity(0.22)))
+                        .overlay(Circle().stroke(Color.yellow.opacity(0.85), lineWidth: 1.2))
+                }
+                .buttonStyle(.plain)
+                ForEach([("voteFor", "🗳"), ("doNotAccuse", "🛡"), ("doNotObject", "🤐")], id: \.0) { kind, icon in
+                    let thirdParty = snapshot.players
+                        .filter { $0.id != me.id && $0.id != target.id && $0.status == .alive }
+                        .max(by: { a, b in
+                            let aScore = (snapshot.anchoredTargetId == a.id ? 1000 : 0) + (snapshot.roundtable?.suspicionScores[a.id] ?? 0)
+                            let bScore = (snapshot.anchoredTargetId == b.id ? 1000 : 0) + (snapshot.roundtable?.suspicionScores[b.id] ?? 0)
+                            return aScore < bScore
+                        })
+                    let conditionTargetId = (kind == "voteFor") ? (thirdParty?.id ?? target.id) : target.id
+                    Button {
+                        session.send(.proposeContract(
+                            counterpartyId: target.id,
+                            stakeItemId: stakeItem?.id,
+                            conditionKind: kind,
+                            targetPlayerId: conditionTargetId
+                        ))
+                        SoundManager.shared.play(.click, volume: 0.7)
+                        showContractDial = false
+                    } label: {
+                        Text(icon)
+                            .font(.system(size: 13))
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(Color.cyan.opacity(0.22)))
+                            .overlay(Circle().stroke(Color.cyan.opacity(0.9), lineWidth: 1.4))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button("×") { showContractDial = false }
                     .font(.caption.bold())
                     .buttonStyle(.plain)
                     .foregroundColor(.gray)
             }
-            if snapshot.observedFacts.isEmpty {
-                Text("暂未察觉到异常动静。")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.gray)
-            } else {
-                ForEach(snapshot.observedFacts.reversed()) { obs in
-                    HStack(spacing: 4) {
-                        Text(obs.isBlurred ? "🌫" : "👁")
-                            .font(.system(size: 10))
-                        Text("[\(formatClock(obs.approxClockSec))] \(obs.subjectLabel)在\(obs.roomLabel)\(obs.verbLabel)")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(obs.isBlurred ? .gray : .white)
-                            .lineLimit(2)
-                        Spacer()
-                        Text("\(Int((obs.confidence * 100).rounded()))%")
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(obs.confidence >= 0.7 ? .mint : (obs.confidence >= 0.45 ? .yellow : .pink))
-                    }
-                }
-            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.94))
+            .overlay(Capsule().stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
+            .clipShape(Capsule())
         }
-        .frame(width: 286)
-        .padding(8)
-        .background(Color(red: 0.06, green: 0.07, blue: 0.14).opacity(0.93))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.75), lineWidth: 1.2))
-        .cornerRadius(8)
-    }
-
-    @ViewBuilder
-    private var entityTracePanelCard: some View {
-        let sortedKeys = snapshot.traceSummaryByKey.keys.sorted()
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text("🔎 实体残留痕迹")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.pink)
-                Spacer()
-                Button("×") { showTracePanel = false }
-                    .font(.caption.bold())
-                    .buttonStyle(.plain)
-                    .foregroundColor(.gray)
-            }
-            ForEach(sortedKeys.prefix(6), id: \.self) { key in
-                let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
-                let cat = parts.first ?? "entity"
-                let eid = parts.count > 1 ? parts[1] : key
-                let label = traceDisplayLabel(category: cat, entityId: eid)
-                let badges = (snapshot.traceSummaryByKey[key] ?? []).joined(separator: "·")
-                HStack(spacing: 4) {
-                    Text("\(label)：\(badges)")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("查验") {
-                        session.send(.inspectEntityTraces(category: cat, entityId: eid))
-                    }
-                    .font(.system(size: 8.5, weight: .bold))
-                    .buttonStyle(.bordered)
-                    Button("擦净") {
-                        session.send(.scrubEntityTraces(category: cat, entityId: eid))
-                    }
-                    .font(.system(size: 8.5, weight: .bold))
-                    .buttonStyle(.bordered)
-                }
-            }
-        }
-        .frame(width: 286)
-        .padding(8)
-        .background(Color(red: 0.14, green: 0.05, blue: 0.08).opacity(0.93))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.pink.opacity(0.75), lineWidth: 1.2))
-        .cornerRadius(8)
-    }
-
-    private func traceDisplayLabel(category: String, entityId: String) -> String {
-        switch category {
-        case "player": return snapshot.players.first(where: { $0.id == entityId })?.displayName ?? entityId
-        case "item": return snapshot.items.first(where: { $0.id == entityId })?.name ?? entityId
-        case "door": return "门(\(entityId))"
-        case "container": return scenario.map.containers.first(where: { $0.id == entityId })?.name ?? entityId
-        case "fixture": return scenario.map.fixtures.first(where: { $0.id == entityId })?.name ?? entityId
-        default: return entityId
-        }
-    }
-
-    @ViewBuilder
-    private func contractComposerCard(me: PlayerView) -> some View {
-        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("📜 发起抵押契约")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(.cyan)
-                Spacer()
-                Button("×") { showContractComposer = false }
-                    .font(.caption.bold())
-                    .buttonStyle(.plain)
-                    .foregroundColor(.gray)
-            }
-            if others.isEmpty {
-                Text("暂无可签约对象。")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.gray)
-            } else {
-                HStack(spacing: 4) {
-                    Text("对象:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractCounterpartyId) {
-                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                HStack(spacing: 4) {
-                    Text("抵押:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractStakeItemId) {
-                        Text("1★ 信用").tag("")
-                        ForEach(myItems) { it in Text(it.name).tag(it.id) }
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                HStack(spacing: 4) {
-                    Text("承诺:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractConditionKind) {
-                        Text("投票给目标").tag("voteFor")
-                        Text("不指控目标").tag("doNotAccuse")
-                        Text("不反对目标").tag("doNotObject")
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                HStack(spacing: 4) {
-                    Text("目标:").font(.system(size: 9.5)).foregroundColor(.gray)
-                    Picker("", selection: $contractTargetId) {
-                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
-                    }.labelsHidden().frame(maxWidth: 130)
-                }
-                Button("发出契约") {
-                    let partner = contractCounterpartyId.isEmpty ? (others.first?.id ?? "") : contractCounterpartyId
-                    let target = contractTargetId.isEmpty ? partner : contractTargetId
-                    let stake: String? = contractStakeItemId.isEmpty ? nil : contractStakeItemId
-                    session.send(.proposeContract(counterpartyId: partner, stakeItemId: stake, conditionKind: contractConditionKind, targetPlayerId: target))
-                    showContractComposer = false
-                }
-                .font(.caption2.bold())
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
-            }
-        }
-        .frame(width: 248)
-        .padding(8)
-        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
-        .cornerRadius(8)
     }
 
     @ViewBuilder
@@ -1636,7 +1536,7 @@ struct GameContainerView: View {
     private func performPlantPocket() {
         guard let me, me.status == .alive, let item = myItems.first else { return }
         if let other = snapshot.players.first(where: { $0.id != me.id && $0.status == .alive && $0.x >= 0 && hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
-            session.send(.plantItemOnPlayer(itemId: item.id, targetPlayerId: other.id))
+            session.send(.startActionChannel(kind: .plantItem, targetCategory: item.id, targetId: other.id))
         }
     }
 
