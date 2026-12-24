@@ -72,6 +72,10 @@ struct RoundtableCanvasView: View {
     }
 
     var body: some View {
+        applyCourtReactions(to: roundtableGeometry)
+    }
+
+    private var roundtableGeometry: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
@@ -259,6 +263,10 @@ struct RoundtableCanvasView: View {
             .coordinateSpace(name: "roundtableSpace")
             .offset(x: slamShake)
         }
+    }
+
+    private func applyCourtReactions<V: View>(to content: V) -> some View {
+        content
         .onChange(of: snapshot.roundtable?.lastObjectionSeq ?? 0) { _, newSeq in
             if newSeq > lastSeenObjectionSeq {
                 lastSeenObjectionSeq = newSeq

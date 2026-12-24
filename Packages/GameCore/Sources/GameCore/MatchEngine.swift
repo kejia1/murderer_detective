@@ -752,12 +752,12 @@ public actor MatchEngine {
             remTime = phaseTimer
         }
 
-        let eavesdropping = (phase == .freeRoam && viewer?.status == .alive)
+        let eavesdropping = (phase == .freeRoam && recipient?.status == .alive)
             ? SensorySystem.isNearLockedDoor(pos: origin, doorDefs: scenario.map.doors, doorStates: doors)
             : false
-        let distractionCD = viewer.map { max(0.0, 12.0 - (matchTime - $0.lastDistractionTime)) } ?? 0.0
+        let distractionCD = recipient.map { max(0.0, 12.0 - (matchTime - $0.lastDistractionTime)) } ?? 0.0
         let ghostOffer: GhostFactOffer? = {
-            guard phase == .freeRoam, let v = viewer, (v.status == .dead || v.status == .jailed) else { return nil }
+            guard phase == .freeRoam, let v = recipient, (v.status == .dead || v.status == .jailed) else { return nil }
             return buildGhostFactOffer()
         }()
         let myRumors: [GhostRumorNote] = ghostRumors.filter { $0.recipientId == recipientId }
@@ -779,8 +779,8 @@ public actor MatchEngine {
                 distance: dist,
                 isOccluded: occ,
                 isDark: isBlackout,
-                observerStress: viewer?.stress ?? 0,
-                observerCredibility: viewer?.credibility ?? FactEngine.maxCredibility,
+                observerStress: recipient?.stress ?? 0,
+                observerCredibility: recipient?.credibility ?? FactEngine.maxCredibility,
                 entropy: matchEntropy
             )
         }
@@ -3346,7 +3346,8 @@ public actor MatchEngine {
             return CommandOutcome(accepted: false, message: "口袋里没有这件物品")
         }
         let ventDestRoomId = scenario.map.fixtures.first(where: { $0.hasCapability(.ventPass) })?.payload ?? scenario.map.rooms.first?.id ?? p.roomId
-        let targetPos = scenario.map.spawnPoints.first(where: { $0.roomId == ventDestRoomId }) ?? scenario.map.roundtableAnchor
+        let spawn = scenario.map.spawnPoints.first(where: { $0.roomId == ventDestRoomId })
+        let targetPos = spawn.map { Point2D(x: $0.x, y: $0.y) } ?? scenario.map.roundtableAnchor
         item.location = .floor(roomId: ventDestRoomId, x: targetPos.x + Double.random(in: -26...26), y: targetPos.y + Double.random(in: -26...26))
         items[itemId] = item
         p.stats.ghostPrankPoints += 12
@@ -4287,15 +4288,16 @@ public actor MatchEngine {
             return CommandOutcome(accepted: false, message: "离目标太远")
         }
         let taskRisk = riskProfile(for: p, baseDuration: 3.5, baseNoiseRadius: 195)
-        var session = activeTaskSessions[playerId] ?? ActiveTaskSession(
+        var session = activeTaskSessions[playerId] ?? TaskSession(
             objectiveId: g.objectiveId,
-            targetX: g.targetX,
-            targetY: g.targetY,
+            title: g.title,
             progress: 0,
             durationSec: taskRisk.effectiveDuration,
             isActivelyChanneling: true,
             isPausedByWitness: false,
-            witnessCount: 0
+            witnessCount: 0,
+            targetX: g.targetX,
+            targetY: g.targetY
         )
         let witnesses = witnessingPlayers(for: p)
         if !witnesses.isEmpty {
