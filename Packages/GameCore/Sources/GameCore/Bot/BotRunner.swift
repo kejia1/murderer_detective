@@ -76,6 +76,48 @@ public struct BotRunner: Sendable {
                     let acceptChance = p.isKiller ? 80 : 65 // Killers love fake alliances!
                     _ = await engine.handleCommand(.respondPact(pactId: pact.id, accept: Int.random(in: 0..<100) < acceptChance), from: id)
                 }
+                // Respond to universal stake-and-breach contracts!
+                for contract in snap.contracts where contract.counterpartyId == id && contract.status == .proposed {
+                    let proposerCred = snap.players.first(where: { $0.id == contract.proposerId })?.credibility ?? 2
+                    let acceptChance = p.isKiller ? 72 : (proposerCred >= 2 ? 68 : 32)
+                    _ = await engine.handleCommand(.respondContract(contractId: contract.id, accept: Int.random(in: 0..<100) < acceptChance), from: id)
+                }
+                // Dynamic Risk-Reward urgency stance driven by stress, blackout, and entropy!
+                let desiredUrgency: ActionUrgency
+                if p.stress >= 62 || snap.entropyPhase == .meltdown {
+                    desiredUrgency = .rushed
+                } else if snap.isBlackout || p.stains.contains(.bloodSleeve) || (p.isKiller && holdingDirty) {
+                    desiredUrgency = .stealth
+                } else {
+                    desiredUrgency = .normal
+                }
+                if p.urgency != desiredUrgency && Int.random(in: 0..<100) < 40 {
+                    _ = await engine.handleCommand(.setActionUrgency(urgency: desiredUrgency), from: id)
+                }
+                // Trace awareness: scrub residue traces off self before walking into crowds, or inspect dirty nearby objects!
+                if let meView = snap.players.first(where: { $0.id == id }),
+                   !meView.traceKinds.isEmpty,
+                   Int.random(in: 0..<100) < 35 {
+                    _ = await engine.handleCommand(.scrubEntityTraces(category: "player", entityId: id), from: id)
+                } else if !p.isKiller,
+                          p.focus >= 20,
+                          let dirtyKey = snap.traceSummaryByKey.keys.first(where: { $0.hasPrefix("door:") || $0.hasPrefix("item:") }),
+                          Int.random(in: 0..<100) < 22 {
+                    let parts = dirtyKey.split(separator: ":", maxSplits: 1).map(String.init)
+                    if parts.count == 2 {
+                        let dirtyKeys = Array(snap.traceSummaryByKey.keys.filter { $0 != dirtyKey })
+                        if p.focus >= 25,
+                           let otherKey = dirtyKeys.first,
+                           Int.random(in: 0..<100) < 40 {
+                            let otherParts = otherKey.split(separator: ":", maxSplits: 1).map(String.init)
+                            if otherParts.count == 2 {
+                                _ = await engine.handleCommand(.compareLineage(catA: parts[0], idA: parts[1], catB: otherParts[0], idB: otherParts[1]), from: id)
+                            }
+                        } else {
+                            _ = await engine.handleCommand(.inspectEntityTraces(category: parts[0], entityId: parts[1]), from: id)
+                        }
+                    }
+                }
 
                 // 2. If bot holds an untorn LeverageCard (Polaroid!), blackmail (item or silence!) or ring bell!
                 let myCards = snap.leverageCards.filter { $0.holderId == id && !$0.isTorn }
@@ -187,10 +229,14 @@ public struct BotRunner: Sendable {
                 // 5. Opportunistic social drama: snap stained/panicking guests, propose alliances, report corpses!
                 if let nearOther = snap.players.first(where: { $0.id != id && $0.status == .alive && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 120 }) {
                     let hasSuspiciousTell = nearOther.isPanicking || !nearOther.stains.isEmpty || nearOther.visibleAct != nil
-                    if hasSuspiciousTell && Int.random(in: 0..<100) < 42 {
+                    if hasSuspiciousTell && p.focus >= 20 && Int.random(in: 0..<100) < 42 {
                         _ = await engine.handleCommand(.snapPhoto(targetPlayerId: nearOther.id), from: id)
                     } else if hypot(nearOther.x - p.x, nearOther.y - p.y) < 92 && Int.random(in: 0..<100) < (p.isKiller ? 18 : 14) {
                         _ = await engine.handleCommand(.proposePact(targetPlayerId: nearOther.id), from: id)
+                    } else if hypot(nearOther.x - p.x, nearOther.y - p.y) < 110 && Int.random(in: 0..<100) < 10 {
+                        let conditionKind = p.isKiller ? "doNotAccuse" : "voteFor"
+                        let targetPick = candidatesPick(from: snap.players, excluding: [id, nearOther.id]) ?? nearOther.id
+                        _ = await engine.handleCommand(.proposeContract(counterpartyId: nearOther.id, stakeItemId: nil, conditionKind: conditionKind, targetPlayerId: targetPick), from: id)
                     }
                 }
                 if let deadNear = snap.players.first(where: { $0.status == .dead && $0.x > 0 && hypot($0.x - p.x, $0.y - p.y) < 120 }),
@@ -251,12 +297,49 @@ public struct BotRunner: Sendable {
                         _ = await engine.handleCommand(.presentEvidence(itemId: ev.id, targetPlayerId: target, slogan: shout), from: id)
                     }
                 }
-                // 5. Smart vote respecting silence deals + strategic plastic alliance betrayals!
+                // 4b. Respond to incoming contracts, attempt evidence-pair linking, & occasionally stake a credibility star in roundtable!
+                if rt.presented.count >= 2 && Int.random(in: 0..<100) < 28 {
+                    let evA = rt.presented[0]
+                    if let evB = rt.presented.dropFirst().first(where: { $0.id != evA.id }) {
+                        _ = await engine.handleCommand(.linkEvidencePair(presentedIdA: evA.id, presentedIdB: evB.id), from: id)
+                    }
+                }
+                for contract in snap.contracts where contract.counterpartyId == id && contract.status == .proposed {
+                    let accept = p.isKiller ? (Int.random(in: 0..<100) < 75) : (Int.random(in: 0..<100) < 60)
+                    _ = await engine.handleCommand(.respondContract(contractId: contract.id, accept: accept), from: id)
+                }
+                if !candidates.isEmpty, Int.random(in: 0..<100) < 12,
+                   let partner = candidates.randomElement(),
+                   let third = candidates.first(where: { $0.id != partner.id }) ?? candidates.first {
+                    let cKind = Bool.random() ? "doNotObject" : "voteFor"
+                    _ = await engine.handleCommand(.proposeContract(counterpartyId: partner.id, stakeItemId: nil, conditionKind: cKind, targetPlayerId: third.id), from: id)
+                }
+                // 4c. Relay observed signals through InformationDiffusionEngine (killers spin, innocents relay faithfully)
+                if p.focus >= 20,
+                   let signal = snap.diffusedSignals.first(where: { !$0.chain.contains(id) && $0.hopCount < InformationDiffusionEngine.maxHops }),
+                   Int.random(in: 0..<100) < 22 {
+                    let intent: DiffusionIntent = p.isKiller ? .spin : .faithful
+                    let overrideRoom: String? = p.isKiller ? scenario.map.rooms.first(where: { $0.id != signal.roomId })?.id : nil
+                    _ = await engine.handleCommand(.relaySignal(signalId: signal.id, intent: intent, overrideRoomId: overrideRoom), from: id)
+                }
+                // 5. Smart vote using subjective observedFacts + suspicion + silence deals + strategic betrayals!
                 if rt.votes[id] == nil {
+                    var subjectiveBias: [String: Int] = [:]
+                    for obs in snap.observedFacts where obs.confidence >= 0.56 && !obs.isBlurred {
+                        if let match = candidates.first(where: { $0.displayName == obs.subjectLabel }) {
+                            let isHot = (obs.verbLabel == "篡改时间" || obs.verbLabel == "拉动电闸" || obs.verbLabel == "下手灭口" || obs.verbLabel == "擦拭痕迹")
+                            if isHot {
+                                subjectiveBias[match.id, default: 0] += 18
+                            }
+                        }
+                    }
                     let nonAlly = votable.filter { !myAllies.contains($0.id) }
                     let pool = nonAlly.isEmpty ? votable : nonAlly
-                    let topTarget = votable.max { (rt.suspicionScores[$0.id] ?? 0) < (rt.suspicionScores[$1.id] ?? 0) }
-                    let topScore = topTarget.flatMap { rt.suspicionScores[$0.id] } ?? 0
+                    let combinedScore: (String) -> Int = { pid in
+                        (rt.suspicionScores[pid] ?? 0) + (subjectiveBias[pid] ?? 0)
+                    }
+                    let topTarget = votable.max { combinedScore($0.id) < combinedScore($1.id) }
+                    let topScore = topTarget.map { combinedScore($0.id) } ?? 0
                     let choice: String
                     if let t = topTarget, myAllies.contains(t.id), (p.isKiller || topScore >= 55 || p.bonusObjective?.kind == .betrayAlly), Int.random(in: 0..<100) < 60 {
                         // Dramatic plastic alliance backstab!
@@ -294,5 +377,9 @@ public struct BotRunner: Sendable {
             }
         }
         return nil
+    }
+
+    private func candidatesPick(from players: [PlayerView], excluding excluded: Set<String>) -> String? {
+        players.first(where: { $0.status == .alive && !excluded.contains($0.id) })?.id
     }
 }

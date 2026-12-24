@@ -63,6 +63,8 @@ public final class WorldScene: SKScene {
     private var prevTaskProgress: Double = 0
     private var wasSpooked = false
     private let cameraFlashOverlay = SKSpriteNode(color: .white, size: CGSize(width: 2400, height: 1800))
+    private let entropyMoodOverlay = SKSpriteNode(color: SKColor(calibratedRed: 0.65, green: 0.14, blue: 0.08, alpha: 1.0), size: CGSize(width: 2400, height: 1800))
+    private let stressPulseOverlay = SKSpriteNode(color: SKColor(calibratedRed: 0.85, green: 0.08, blue: 0.18, alpha: 1.0), size: CGSize(width: 2400, height: 1800))
 
     public var onSnapPhoto: (() -> Void)?
     public var onSnapPhotoAimed: ((Double, Double) -> Void)?
@@ -75,7 +77,16 @@ public final class WorldScene: SKScene {
     public var onFakeShoeCover: (() -> Void)?
     public var onGhostBoo: (() -> Void)?
     public var onTossDistraction: ((Double, Double) -> Void)?
+    public var onClickPickupItem: ((String) -> Void)?
+    public var onClickTakeFromContainer: ((String, String) -> Void)?
+    public var onClickDoor: ((String, Bool) -> Void)?
+    public var onClickFixture: ((FixtureDef) -> Void)?
+    public var onCompareLineage: ((String, String, String, String) -> Void)?
     public var onViewfinderChanged: ((Bool) -> Void)?
+
+    // Hover frame + physical prompt cue
+    private let hoverBoxNode = SKShapeNode()
+    private let hoverLabelNode = SKLabelNode(fontNamed: "Menlo-Bold")
 
     // Direct mouse interaction state
     public var isViewfinderActive: Bool = false {
@@ -162,9 +173,29 @@ public final class WorldScene: SKScene {
         buildMiniMap()
         buildRainOverlay()
 
+        hoverBoxNode.strokeColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.92)
+        hoverBoxNode.fillColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.08)
+        hoverBoxNode.lineWidth = 1.6
+        hoverBoxNode.zPosition = 79
+        hoverBoxNode.isHidden = true
+        hoverLabelNode.fontSize = 10
+        hoverLabelNode.fontColor = PixelArtFactory.color(hex: "#FFE082")
+        hoverLabelNode.verticalAlignmentMode = .bottom
+        hoverLabelNode.position = CGPoint(x: 0, y: 20)
+        hoverBoxNode.addChild(hoverLabelNode)
+        guidanceLayer.addChild(hoverBoxNode)
+
         cameraFlashOverlay.alpha = 0
         cameraFlashOverlay.zPosition = 98
         worldCamera.addChild(cameraFlashOverlay)
+
+        entropyMoodOverlay.alpha = 0
+        entropyMoodOverlay.zPosition = 90
+        worldCamera.addChild(entropyMoodOverlay)
+
+        stressPulseOverlay.alpha = 0
+        stressPulseOverlay.zPosition = 91
+        worldCamera.addChild(stressPulseOverlay)
 
         fogShapeNode.strokeColor = .clear
         fogShapeNode.fillColor = NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.06, alpha: 0.78)
@@ -399,6 +430,22 @@ public final class WorldScene: SKScene {
         syncSoundRipples(snapshot.soundRipples, matchTime: snapshot.matchTime)
         syncAllyBloodline(snapshot: snapshot)
         syncSilhouettes(snapshot.silhouettes, isFlash: snapshot.isLightningFlash)
+        // Universal visual atmosphere for match entropy & local player stress
+        let entTargetAlpha: CGFloat
+        switch snapshot.entropyPhase {
+        case .calm: entTargetAlpha = 0.0
+        case .tense: entTargetAlpha = 0.04
+        case .volatile: entTargetAlpha = 0.10
+        case .meltdown: entTargetAlpha = 0.16 + 0.04 * CGFloat(sin(snapshot.matchTime * 5.0))
+        }
+        entropyMoodOverlay.alpha = entTargetAlpha
+        let myStress = snapshot.players.first(where: { $0.id == localPlayerId })?.stress ?? 0
+        if myStress >= 55 {
+            let intensity = CGFloat(min(1.0, (myStress - 55.0) / 45.0))
+            stressPulseOverlay.alpha = (0.06 + 0.07 * intensity) * (0.65 + 0.35 * CGFloat(abs(sin(snapshot.matchTime * 6.5))))
+        } else {
+            stressPulseOverlay.alpha = 0
+        }
         updateFog(snapshot: snapshot)
         updatePrivateGuidanceAndPrompt(snapshot: snapshot)
         updateMiniMap(snapshot: snapshot)
@@ -880,12 +927,41 @@ public final class WorldScene: SKScene {
     }
 
     private func syncDoors(_ states: [DoorState]) {
+        let traceKeys = latestSnapshot?.traceSummaryByKey ?? [:]
+        let matchedKeys = Set(latestSnapshot?.matchedLineageKeys ?? [])
         for ds in states {
             guard let node = doorNodes[ds.id] else { continue }
+            let isDirty = traceKeys["door:\(ds.id)"] != nil
+            let isMatched = matchedKeys.contains("door:\(ds.id)")
             if ds.isLocked {
                 node.color = PixelArtFactory.color(hex: "#C62828", alpha: 0.92)
+            } else if isDirty {
+                node.color = PixelArtFactory.color(hex: "#AD1457", alpha: 0.65)
             } else {
                 node.color = PixelArtFactory.color(hex: "#6B543E", alpha: 0.25)
+            }
+            let existingMatch = node.childNode(withName: "lineageMatchRing")
+            if isMatched {
+                let ring: SKNode
+                if let existing = existingMatch {
+                    ring = existing
+                } else {
+                    let created = SKShapeNode(rectOf: CGSize(width: node.size.width + 10, height: node.size.height + 10), cornerRadius: 5)
+                    created.name = "lineageMatchRing"
+                    created.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.95)
+                    created.fillColor = .clear
+                    created.lineWidth = 2.2
+                    created.zPosition = 2
+                    created.run(.repeatForever(.sequence([
+                        .fadeAlpha(to: 0.35, duration: 0.45),
+                        .fadeAlpha(to: 1.0, duration: 0.45)
+                    ])))
+                    node.addChild(created)
+                    ring = created
+                }
+                ring.isHidden = false
+            } else {
+                existingMatch?.isHidden = true
             }
         }
     }
@@ -1032,25 +1108,67 @@ public final class WorldScene: SKScene {
     }
 
     private func syncItems(_ items: [EvidenceItem]) {
+        let traceKeys = latestSnapshot?.traceSummaryByKey ?? [:]
+        let matchedKeys = Set(latestSnapshot?.matchedLineageKeys ?? [])
         var activeFloorIDs = Set<String>()
         for item in items {
             guard case .floor(_, let x, let y) = item.location else { continue }
             activeFloorIDs.insert(item.id)
+            let node: SKSpriteNode
             if let existing = itemNodes[item.id] {
                 existing.position = CGPoint(x: x, y: y)
                 existing.isHidden = false
+                node = existing
             } else {
-                let node = SKSpriteNode(texture: PixelArtFactory.makeItemTexture(colorHex: item.colorHex, kind: item.kind))
-                node.size = CGSize(width: 18, height: 18)
-                node.position = CGPoint(x: x, y: y)
-                node.zPosition = 16
+                let created = SKSpriteNode(texture: PixelArtFactory.makeItemTexture(colorHex: item.colorHex, kind: item.kind))
+                created.size = CGSize(width: 18, height: 18)
+                created.position = CGPoint(x: x, y: y)
+                created.zPosition = 16
                 let pulse = SKAction.repeatForever(.sequence([
                     .scale(to: 1.12, duration: 0.55),
                     .scale(to: 0.96, duration: 0.55)
                 ]))
-                node.run(pulse)
-                itemLayer.addChild(node)
-                itemNodes[item.id] = node
+                created.run(pulse)
+                itemLayer.addChild(created)
+                itemNodes[item.id] = created
+                node = created
+            }
+            let isDirty = traceKeys["item:\(item.id)"] != nil
+            let isMatched = matchedKeys.contains("item:\(item.id)")
+            let existingHalo = node.childNode(withName: "traceHalo")
+            if isDirty && existingHalo == nil {
+                let halo = SKShapeNode(circleOfRadius: 12)
+                halo.name = "traceHalo"
+                halo.strokeColor = PixelArtFactory.color(hex: "#F48FB1", alpha: 0.9)
+                halo.lineWidth = 1.6
+                halo.fillColor = .clear
+                halo.zPosition = -1
+                node.addChild(halo)
+            } else {
+                existingHalo?.isHidden = !isDirty
+            }
+            let existingMatch = node.childNode(withName: "lineageMatchRing")
+            if isMatched {
+                let ring: SKNode
+                if let existing = existingMatch {
+                    ring = existing
+                } else {
+                    let created = SKShapeNode(circleOfRadius: 17)
+                    created.name = "lineageMatchRing"
+                    created.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.95)
+                    created.fillColor = .clear
+                    created.lineWidth = 2.0
+                    created.zPosition = -2
+                    created.run(.repeatForever(.sequence([
+                        .group([.scale(to: 1.18, duration: 0.45), .fadeAlpha(to: 0.45, duration: 0.45)]),
+                        .group([.scale(to: 0.96, duration: 0.45), .fadeAlpha(to: 1.0, duration: 0.45)])
+                    ])))
+                    node.addChild(created)
+                    ring = created
+                }
+                ring.isHidden = false
+            } else {
+                existingMatch?.isHidden = true
             }
         }
         for (id, node) in itemNodes where !activeFloorIDs.contains(id) {
@@ -1059,6 +1177,7 @@ public final class WorldScene: SKScene {
     }
 
     private func syncActors(_ players: [PlayerView], isBlackout: Bool) {
+        let matchedKeys = Set(latestSnapshot?.matchedLineageKeys ?? [])
         var seen = Set<String>()
         for p in players {
             seen.insert(p.id)
@@ -1069,6 +1188,28 @@ public final class WorldScene: SKScene {
             } else {
                 container = SKNode()
                 container.zPosition = 22
+                let focusRing = SKShapeNode(circleOfRadius: 23)
+                focusRing.name = "focusRing"
+                focusRing.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.55)
+                focusRing.fillColor = .clear
+                focusRing.lineWidth = 2.0
+                focusRing.zPosition = -2
+                focusRing.isHidden = true
+                container.addChild(focusRing)
+
+                let lineageMatchRing = SKShapeNode(circleOfRadius: 28)
+                lineageMatchRing.name = "lineageMatchRing"
+                lineageMatchRing.strokeColor = PixelArtFactory.color(hex: "#18FFFF", alpha: 0.95)
+                lineageMatchRing.fillColor = .clear
+                lineageMatchRing.lineWidth = 2.2
+                lineageMatchRing.zPosition = -3
+                lineageMatchRing.isHidden = true
+                lineageMatchRing.run(.repeatForever(.sequence([
+                    .group([.scale(to: 1.14, duration: 0.45), .fadeAlpha(to: 0.35, duration: 0.45)]),
+                    .group([.scale(to: 0.96, duration: 0.45), .fadeAlpha(to: 1.0, duration: 0.45)])
+                ])))
+                container.addChild(lineageMatchRing)
+
                 let sprite = SKSpriteNode()
                 sprite.name = "sprite"
                 sprite.size = CGSize(width: 24, height: 36)
@@ -1103,6 +1244,13 @@ public final class WorldScene: SKScene {
                 panicLabel.position = CGPoint(x: 0, y: 36)
                 panicLabel.isHidden = true
                 container.addChild(panicLabel)
+
+                let traceDot = SKLabelNode(text: "🧬")
+                traceDot.name = "traceDot"
+                traceDot.fontSize = 9
+                traceDot.position = CGPoint(x: 16, y: 14)
+                traceDot.isHidden = true
+                container.addChild(traceDot)
 
                 actorLayer.addChild(container)
                 actorNodes[p.id] = container
@@ -1168,6 +1316,27 @@ public final class WorldScene: SKScene {
                 if p.isPanicking {
                     panic.position = CGPoint(x: CGFloat.random(in: -3...3), y: 36 + CGFloat.random(in: 0...4))
                 }
+            }
+
+            if let traceDot = container.childNode(withName: "traceDot") as? SKLabelNode {
+                traceDot.isHidden = p.traceKinds.isEmpty || (isBlackout && p.id != localPlayerId)
+            }
+
+            if let focusRing = container.childNode(withName: "focusRing") as? SKShapeNode {
+                let showFocus = (p.id == localPlayerId && p.status == .alive)
+                focusRing.isHidden = !showFocus
+                if showFocus {
+                    let ratio = CGFloat(max(0.0, min(1.0, p.focus / ScarcityEngine.maxFocus)))
+                    let hex = ratio >= 0.55 ? "#18FFFF" : (ratio >= 0.25 ? "#FFD54F" : "#FF5252")
+                    focusRing.strokeColor = PixelArtFactory.color(hex: hex, alpha: 0.25 + ratio * 0.55)
+                    focusRing.lineWidth = 1.2 + ratio * 1.4
+                    focusRing.setScale(0.86 + ratio * 0.20)
+                }
+            }
+
+            if let matchRing = container.childNode(withName: "lineageMatchRing") as? SKShapeNode {
+                let showMatch = matchedKeys.contains("player:\(p.id)") && !(isBlackout && p.id != localPlayerId)
+                matchRing.isHidden = !showMatch
             }
 
             if let label = container.childNode(withName: "label") as? SKLabelNode {
@@ -1263,11 +1432,11 @@ public final class WorldScene: SKScene {
 
     // MARK: - Keyboard Handling (Local Event Monitor + ↑↓←→ / WASD — immune to SwiftUI focus loss!)
 
-    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35, 9, 11, 17]
+    private static let gameKeyCodes: Set<UInt16> = [123, 124, 125, 126, 0, 1, 2, 13, 3, 14, 49, 37, 12, 5, 40, 15, 46, 53, 8, 18, 19, 20, 35, 9, 11, 17, 7]
 
-    private func spawnTaskSparks(at point: CGPoint) {
+    private func spawnTaskSparks(at point: CGPoint, hex: String = "#FFD54F") {
         for _ in 0..<5 {
-            let spark = SKSpriteNode(color: PixelArtFactory.color(hex: "#FFD54F"), size: CGSize(width: 4, height: 4))
+            let spark = SKSpriteNode(color: PixelArtFactory.color(hex: hex), size: CGSize(width: 4, height: 4))
             spark.position = point
             spark.zPosition = 78
             guidanceLayer.addChild(spark)
@@ -1277,6 +1446,55 @@ public final class WorldScene: SKScene {
                 .group([.moveBy(x: dx, y: dy, duration: 0.25), .fadeOut(withDuration: 0.25)]),
                 .removeFromParent()
             ]))
+        }
+    }
+
+    private func triggerCompareLineage(explicitTarget: (cat: String, id: String, pos: CGPoint)? = nil) {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else { return }
+        let dirtyKeys = Set(snap.traceSummaryByKey.keys)
+        var candidates: [(cat: String, id: String, pos: CGPoint, dist: Double)] = []
+        for item in snap.items where dirtyKeys.contains("item:\(item.id)") {
+            if case .floor(_, let ix, let iy) = item.location {
+                let d = hypot(ix - me.x, iy - me.y)
+                if d <= 125 { candidates.append(("item", item.id, CGPoint(x: ix, y: iy), d)) }
+            }
+        }
+        for dDef in scenario.map.doors where dirtyKeys.contains("door:\(dDef.id)") {
+            let d = hypot(dDef.x - me.x, dDef.y - me.y)
+            if d <= 125 { candidates.append(("door", dDef.id, CGPoint(x: dDef.x, y: dDef.y), d)) }
+        }
+        for p in snap.players where p.id != me.id && p.status == .alive && p.x >= 0 && dirtyKeys.contains("player:\(p.id)") {
+            let d = hypot(p.x - me.x, p.y - me.y)
+            if d <= 125 { candidates.append(("player", p.id, CGPoint(x: p.x, y: p.y), d)) }
+        }
+        candidates.sort { $0.dist < $1.dist }
+
+        let meHasTrace = dirtyKeys.contains("player:\(me.id)")
+        if let explicit = explicitTarget {
+            if meHasTrace {
+                spawnTaskSparks(at: explicit.pos, hex: "#18FFFF")
+                SoundManager.shared.play(.click, volume: 0.72)
+                onCompareLineage?("player", me.id, explicit.cat, explicit.id)
+                return
+            } else if let other = candidates.first(where: { !($0.cat == explicit.cat && $0.id == explicit.id) }) {
+                spawnTaskSparks(at: explicit.pos, hex: "#18FFFF")
+                spawnTaskSparks(at: other.pos, hex: "#18FFFF")
+                SoundManager.shared.play(.click, volume: 0.72)
+                onCompareLineage?(explicit.cat, explicit.id, other.cat, other.id)
+                return
+            }
+        }
+        if meHasTrace, let first = candidates.first {
+            spawnTaskSparks(at: first.pos, hex: "#18FFFF")
+            SoundManager.shared.play(.click, volume: 0.72)
+            onCompareLineage?("player", me.id, first.cat, first.id)
+        } else if candidates.count >= 2 {
+            spawnTaskSparks(at: candidates[0].pos, hex: "#18FFFF")
+            spawnTaskSparks(at: candidates[1].pos, hex: "#18FFFF")
+            SoundManager.shared.play(.click, volume: 0.72)
+            onCompareLineage?(candidates[0].cat, candidates[0].id, candidates[1].cat, candidates[1].id)
         }
     }
 
@@ -1303,6 +1521,7 @@ public final class WorldScene: SKScene {
         case 9: return "V"
         case 11: return "B"
         case 17: return "T"
+        case 7: return "X"
         default: return "\(code)"
         }
     }
@@ -1361,6 +1580,8 @@ public final class WorldScene: SKScene {
             onGhostBoo?()
         case 17: // T: toss distraction pebble toward mouse cursor to emit fake sound ripple
             onTossDistraction?(Double(lastMouseWorld.x), Double(lastMouseWorld.y))
+        case 7: // X: compare residue lineage against nearest visible dirty entity
+            triggerCompareLineage()
         case 53: // Esc: cancel viewfinder or channeling task
             if isViewfinderActive {
                 isViewfinderActive = false
@@ -1380,7 +1601,10 @@ public final class WorldScene: SKScene {
         lastMouseWorld = pt
         if isViewfinderActive {
             viewfinderNode.position = pt
+            hoverBoxNode.isHidden = true
+            return
         }
+        updateHoverHighlight(at: pt)
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -1412,9 +1636,199 @@ public final class WorldScene: SKScene {
             return
         }
 
-        // 3. Alive: start rag-scrubbing a floor decal directly under the cursor!
+        // 2b. Alive Shift-click: compare residue lineage directly on clicked dirty entity (zero text card!)
+        if me.status == .alive && event.modifierFlags.contains(.shift) {
+            if let item = snap.items.first(where: {
+                if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
+                return false
+            }), case .floor(_, let ix, let iy) = item.location {
+                triggerCompareLineage(explicitTarget: ("item", item.id, CGPoint(x: ix, y: iy)))
+                return
+            }
+            if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 38 }) {
+                triggerCompareLineage(explicitTarget: ("door", d.id, CGPoint(x: d.x, y: d.y)))
+                return
+            }
+            if let target = snap.players.first(where: { $0.id != me.id && $0.status == .alive && $0.x >= 0 && hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 28 }) {
+                triggerCompareLineage(explicitTarget: ("player", target.id, CGPoint(x: target.x, y: target.y)))
+                return
+            }
+        }
+
+        // 3. Alive direct-click: floor item pickup (must click on the item itself!)
+        if let item = snap.items.first(where: {
+            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
+            return false
+        }) {
+            if case .floor(_, let ix, let iy) = item.location {
+                if hypot(ix - me.x, iy - me.y) <= 108 {
+                    spawnTaskSparks(at: CGPoint(x: ix, y: iy))
+                    SoundManager.shared.play(.click, volume: 0.72)
+                    onClickPickupItem?(item.id)
+                } else {
+                    pulseHighlight(at: CGPoint(x: ix, y: iy), label: "走近一点拾取")
+                }
+                return
+            }
+        }
+
+        // 4. Direct-click container to take an item out
+        if let c = scenario.map.containers.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }) {
+            if let cItem = snap.items.first(where: { $0.location == .container(containerId: c.id) }) {
+                if hypot(c.x - me.x, c.y - me.y) <= 108 {
+                    spawnTaskSparks(at: CGPoint(x: c.x, y: c.y))
+                    SoundManager.shared.play(.click, volume: 0.72)
+                    onClickTakeFromContainer?(cItem.id, c.id)
+                } else {
+                    pulseHighlight(at: CGPoint(x: c.x, y: c.y), label: "走近一点拉开")
+                }
+                return
+            }
+        }
+
+        // 5. Direct-click fixture (opens tactile clock dial / breaker lever / rings bell / hints drag-to-burn)
+        if let f = scenario.map.fixtures.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 40 }) {
+            if hypot(f.x - me.x, f.y - me.y) <= 108 {
+                if f.hasCapability(.destroyStation) {
+                    pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: "把道具拖到这里销毁")
+                } else if f.hasCapability(.dropOff) {
+                    pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: "把道具拖到这里交付")
+                } else {
+                    SoundManager.shared.play(.click, volume: 0.75)
+                    onClickFixture?(f)
+                }
+            } else {
+                pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: "走近一点操作")
+            }
+            return
+        }
+
+        // 6. Direct-click door to lock / unlock
+        if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 38 }) {
+            if hypot(d.x - me.x, d.y - me.y) <= 98 {
+                let locked = snap.doors.first(where: { $0.id == d.id })?.isLocked ?? false
+                SoundManager.shared.play(.doorRattle, volume: 0.75)
+                onClickDoor?(d.id, !locked)
+            } else {
+                pulseHighlight(at: CGPoint(x: d.x, y: d.y), label: "走近一点开关门")
+            }
+            return
+        }
+
+        // 7. Alive: start rag-scrubbing a floor decal directly under the cursor!
         scrubLastPoint = pt
         tryScrubDecal(at: pt, me: me, snap: snap, force: true)
+    }
+
+    public func pulseNearestInteractable() {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else { return }
+        if let item = snap.items.first(where: {
+            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - me.x, iy - me.y) <= 115 }
+            return false
+        }), case .floor(_, let ix, let iy) = item.location {
+            pulseHighlight(at: CGPoint(x: ix, y: iy), label: "🖱 点击拾取【\(item.name)】")
+            return
+        }
+        if let d = snap.decals.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 115 }) {
+            pulseHighlight(at: CGPoint(x: d.x, y: d.y), label: "🧽 按住鼠标来回擦除")
+            return
+        }
+        if let c = scenario.map.containers.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 115 }),
+           snap.items.contains(where: { $0.location == .container(containerId: c.id) }) {
+            pulseHighlight(at: CGPoint(x: c.x, y: c.y), label: "🖱 点击拉开【\(c.name)】")
+            return
+        }
+        if let f = scenario.map.fixtures.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 115 }) {
+            let hint: String
+            if f.hasCapability(.clockTamper) { hint = "🖱 点击拨动挂钟" }
+            else if f.hasCapability(.powerSwitch) { hint = "🖱 点击拉开电闸" }
+            else if f.hasCapability(.destroyStation) { hint = "🔥 把道具拖到这里销毁" }
+            else if f.hasCapability(.dropOff) { hint = "📥 把道具拖到这里交付" }
+            else if f.hasCapability(.meetingBell) { hint = "🖱 点击摇响铜铃" }
+            else if f.hasCapability(.disguiseStation) { hint = "🖱 点击更换鞋套" }
+            else { hint = "🖱 点击交互" }
+            pulseHighlight(at: CGPoint(x: f.x, y: f.y), label: hint)
+            return
+        }
+        if let d = scenario.map.doors.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 105 }) {
+            pulseHighlight(at: CGPoint(x: d.x, y: d.y), label: "🖱 点击门锁开关")
+        }
+    }
+
+    public func pulseHighlight(at pt: CGPoint, label: String) {
+        let ring = SKShapeNode(circleOfRadius: 18)
+        ring.strokeColor = PixelArtFactory.color(hex: "#FFD54F", alpha: 0.95)
+        ring.fillColor = .clear
+        ring.lineWidth = 2.2
+        ring.position = pt
+        ring.zPosition = 82
+        guidanceLayer.addChild(ring)
+        ring.run(.sequence([
+            .group([.scale(to: 1.9, duration: 0.45), .fadeOut(withDuration: 0.45)]),
+            .removeFromParent()
+        ]))
+        let tip = SKLabelNode(fontNamed: "Menlo-Bold")
+        tip.text = label
+        tip.fontSize = 11
+        tip.fontColor = PixelArtFactory.color(hex: "#FFF59D")
+        tip.position = CGPoint(x: pt.x, y: pt.y + 24)
+        tip.zPosition = 83
+        guidanceLayer.addChild(tip)
+        tip.run(.sequence([
+            .group([.moveBy(x: 0, y: 14, duration: 1.25), .sequence([.wait(forDuration: 0.75), .fadeOut(withDuration: 0.5)])]),
+            .removeFromParent()
+        ]))
+    }
+
+    private func updateHoverHighlight(at pt: CGPoint) {
+        guard let snap = latestSnapshot, snap.phase == .freeRoam,
+              let me = snap.players.first(where: { $0.id == localPlayerId }),
+              me.status == .alive else {
+            hoverBoxNode.isHidden = true
+            return
+        }
+        let showBox: (CGPoint, CGFloat, String) -> Void = { pos, rad, text in
+            self.hoverBoxNode.path = CGPath(roundedRect: CGRect(x: -rad, y: -rad, width: rad * 2, height: rad * 2), cornerWidth: 6, cornerHeight: 6, transform: nil)
+            self.hoverBoxNode.position = pos
+            self.hoverLabelNode.text = text
+            self.hoverLabelNode.position = CGPoint(x: 0, y: rad + 5)
+            self.hoverBoxNode.isHidden = false
+        }
+        if let item = snap.items.first(where: {
+            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - Double(pt.x), iy - Double(pt.y)) <= 28 }
+            return false
+        }), case .floor(_, let ix, let iy) = item.location {
+            showBox(CGPoint(x: ix, y: iy), 16, hypot(ix - me.x, iy - me.y) <= 108 ? "🖱拾取" : "走近拾取")
+            return
+        }
+        if let d = snap.decals.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 26 }) {
+            showBox(CGPoint(x: d.x, y: d.y), 16, hypot(d.x - me.x, d.y - me.y) <= 105 ? "🧽拖擦" : "走近擦")
+            return
+        }
+        if let c = scenario.map.containers.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }),
+           snap.items.contains(where: { $0.location == .container(containerId: c.id) }) {
+            showBox(CGPoint(x: c.x, y: c.y), 22, "🖱拉开")
+            return
+        }
+        if let f = scenario.map.fixtures.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 40 }) {
+            let txt: String
+            if f.hasCapability(.clockTamper) { txt = "🕰点击拨表" }
+            else if f.hasCapability(.powerSwitch) { txt = "⚡️点击拉闸" }
+            else if f.hasCapability(.destroyStation) { txt = "🔥拖入销毁" }
+            else if f.hasCapability(.dropOff) { txt = "📥拖入交付" }
+            else if f.hasCapability(.meetingBell) { txt = "🔔点击摇铃" }
+            else if f.hasCapability(.disguiseStation) { txt = "👢点击鞋架" }
+            else { txt = "🖱交互" }
+            showBox(CGPoint(x: f.x, y: f.y), 24, txt)
+            return
+        }
+        if let d = scenario.map.doors.first(where: { hypot($0.x - Double(pt.x), $0.y - Double(pt.y)) <= 36 }) {
+            showBox(CGPoint(x: d.x, y: d.y), 22, "🚪开关")
+            return
+        }
+        hoverBoxNode.isHidden = true
     }
 
     public override func mouseDragged(with event: NSEvent) {

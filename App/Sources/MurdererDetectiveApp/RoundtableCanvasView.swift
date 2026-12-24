@@ -41,6 +41,12 @@ struct RoundtableCanvasView: View {
     @State private var showLinkFlash: Bool = false
     @State private var lastSeenRedemptionSeq: Int = 0
     @State private var showRedemptionFlash: Bool = false
+    @State private var showObservedFacts: Bool = false
+    @State private var showContractComposer: Bool = false
+    @State private var contractCounterpartyId: String = ""
+    @State private var contractStakeItemId: String = ""
+    @State private var contractConditionKind: String = "voteFor"
+    @State private var contractTargetId: String = ""
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -66,10 +72,6 @@ struct RoundtableCanvasView: View {
     }
 
     var body: some View {
-        applyCourtReactions(to: roundtableGeometry)
-    }
-
-    private var roundtableGeometry: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
@@ -124,6 +126,11 @@ struct RoundtableCanvasView: View {
                     .frame(maxWidth: max(260, seatRx * 1.05), maxHeight: max(130, seatRy * 0.90))
                     .position(tableCenter)
 
+                // Diegetic Signal Orbs & Forked Contradiction Arcs along the felt rim (zero text cards!)
+                if !snapshot.diffusedSignals.isEmpty {
+                    signalOrbsOverlay(center: tableCenter, rx: seatRx * 0.56, ry: seatRy * 0.52)
+                }
+
                 // Seated Pixel Portraits Around the Oval Table
                 ForEach(Array(snapshot.players.enumerated()), id: \.element.id) { idx, p in
                     let pt = seatPoints[idx]
@@ -139,6 +146,25 @@ struct RoundtableCanvasView: View {
                     }
                     .padding(.bottom, 12)
                     .padding(.horizontal, 16)
+                }
+
+                // Top-Right Court Panels: Incoming Contracts, Observed Facts & Contract Composer
+                VStack {
+                    HStack {
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            roundtableIncomingContracts
+                            if showObservedFacts {
+                                roundtableObservedFactsCard
+                            }
+                            if showContractComposer, let me {
+                                roundtableContractComposer(me: me)
+                            }
+                        }
+                    }
+                    .padding(.top, 56)
+                    .padding(.trailing, 14)
+                    Spacer()
                 }
 
                 // Floating Dragged Card Preview
@@ -233,88 +259,84 @@ struct RoundtableCanvasView: View {
             .coordinateSpace(name: "roundtableSpace")
             .offset(x: slamShake)
         }
-    }
-
-    private func applyCourtReactions<V: View>(to content: V) -> some View {
-        content
-            .onChange(of: snapshot.roundtable?.lastObjectionSeq ?? 0) { _, newSeq in
-                if newSeq > lastSeenObjectionSeq {
-                    lastSeenObjectionSeq = newSeq
-                    SoundManager.shared.play(.objection, volume: 0.92)
-                    withAnimation(.spring(response: 0.14, dampingFraction: 0.3)) {
-                        showObjectionFlash = true; slamShake = 18
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = -12 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) {
-                        withAnimation(.easeOut(duration: 0.25)) { showObjectionFlash = false }
+        .onChange(of: snapshot.roundtable?.lastObjectionSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenObjectionSeq {
+                lastSeenObjectionSeq = newSeq
+                SoundManager.shared.play(.objection, volume: 0.92)
+                withAnimation(.spring(response: 0.14, dampingFraction: 0.3)) {
+                    showObjectionFlash = true; slamShake = 18
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = -12 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) {
+                    withAnimation(.easeOut(duration: 0.25)) { showObjectionFlash = false }
+                }
+            }
+        }
+        .onChange(of: snapshot.roundtable?.betrayalSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenBetrayalSeq {
+                lastSeenBetrayalSeq = newSeq
+                SoundManager.shared.play(.betrayalSting, volume: 0.92)
+                withAnimation(.spring(response: 0.14, dampingFraction: 0.28)) {
+                    showBetrayalFlash = true; slamShake = -18
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = 14 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) {
+                    withAnimation(.easeOut(duration: 0.3)) { showBetrayalFlash = false }
+                }
+            }
+        }
+        .onChange(of: snapshot.roundtable?.inspectionSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenInspectionSeq, let reveal = snapshot.roundtable?.activeInspection {
+                lastSeenInspectionSeq = newSeq
+                withAnimation(.spring(response: 0.16, dampingFraction: 0.35)) {
+                    activeInspectionReveal = reveal; slamShake = 12
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { slamShake = -8 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                    if activeInspectionReveal?.seq == reveal.seq {
+                        withAnimation(.easeOut(duration: 0.25)) { activeInspectionReveal = nil }
                     }
                 }
             }
-            .onChange(of: snapshot.roundtable?.betrayalSeq ?? 0) { _, newSeq in
-                if newSeq > lastSeenBetrayalSeq {
-                    lastSeenBetrayalSeq = newSeq
-                    SoundManager.shared.play(.betrayalSting, volume: 0.92)
-                    withAnimation(.spring(response: 0.14, dampingFraction: 0.28)) {
-                        showBetrayalFlash = true; slamShake = -18
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = 14 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { slamShake = 0 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.65) {
-                        withAnimation(.easeOut(duration: 0.3)) { showBetrayalFlash = false }
-                    }
+        }
+        .onChange(of: snapshot.roundtable?.lastLinkSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenLinkSeq {
+                lastSeenLinkSeq = newSeq
+                SoundManager.shared.play(.deskSlam, volume: 0.92)
+                withAnimation(.spring(response: 0.14, dampingFraction: 0.28)) {
+                    showLinkFlash = true; slamShake = 14
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = -10 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
+                    withAnimation(.easeOut(duration: 0.28)) { showLinkFlash = false }
                 }
             }
-            .onChange(of: snapshot.roundtable?.inspectionSeq ?? 0) { _, newSeq in
-                if newSeq > lastSeenInspectionSeq, let reveal = snapshot.roundtable?.activeInspection {
-                    lastSeenInspectionSeq = newSeq
-                    withAnimation(.spring(response: 0.16, dampingFraction: 0.35)) {
-                        activeInspectionReveal = reveal; slamShake = 12
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { slamShake = -8 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { slamShake = 0 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
-                        if activeInspectionReveal?.seq == reveal.seq {
-                            withAnimation(.easeOut(duration: 0.25)) { activeInspectionReveal = nil }
-                        }
-                    }
+        }
+        .onChange(of: snapshot.roundtable?.redemptionSeq ?? 0) { _, newSeq in
+            if newSeq > lastSeenRedemptionSeq {
+                lastSeenRedemptionSeq = newSeq
+                SoundManager.shared.play(.objection, volume: 0.96)
+                withAnimation(.spring(response: 0.15, dampingFraction: 0.30)) {
+                    showRedemptionFlash = true; slamShake = 16
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { slamShake = -12 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.27) { slamShake = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.85) {
+                    withAnimation(.easeOut(duration: 0.30)) { showRedemptionFlash = false }
                 }
             }
-            .onChange(of: snapshot.roundtable?.lastLinkSeq ?? 0) { _, newSeq in
-                if newSeq > lastSeenLinkSeq {
-                    lastSeenLinkSeq = newSeq
-                    SoundManager.shared.play(.deskSlam, volume: 0.92)
-                    withAnimation(.spring(response: 0.14, dampingFraction: 0.28)) {
-                        showLinkFlash = true; slamShake = 14
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { slamShake = -10 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { slamShake = 0 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.55) {
-                        withAnimation(.easeOut(duration: 0.28)) { showLinkFlash = false }
-                    }
-                }
+        }
+        .onChange(of: snapshot.roundtable?.searchBannerText) { _, text in
+            if let text, text.contains("翻车社死") {
+                SoundManager.shared.play(.badgeShatter, volume: 0.9)
+            } else if let text, text.contains("搜身大成功") {
+                SoundManager.shared.play(.deskSlam, volume: 0.85)
             }
-            .onChange(of: snapshot.roundtable?.redemptionSeq ?? 0) { _, newSeq in
-                if newSeq > lastSeenRedemptionSeq {
-                    lastSeenRedemptionSeq = newSeq
-                    SoundManager.shared.play(.objection, volume: 0.96)
-                    withAnimation(.spring(response: 0.15, dampingFraction: 0.30)) {
-                        showRedemptionFlash = true; slamShake = 16
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { slamShake = -12 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.27) { slamShake = 0 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.85) {
-                        withAnimation(.easeOut(duration: 0.30)) { showRedemptionFlash = false }
-                    }
-                }
-            }
-            .onChange(of: snapshot.roundtable?.searchBannerText) { _, text in
-                if let text, text.contains("翻车社死") {
-                    SoundManager.shared.play(.badgeShatter, volume: 0.9)
-                } else if let text, text.contains("搜身大成功") {
-                    SoundManager.shared.play(.deskSlam, volume: 0.85)
-                }
-            }
+        }
     }
 
     private var topBar: some View {
@@ -326,6 +348,38 @@ struct RoundtableCanvasView: View {
                 .font(.caption2.bold())
                 .foregroundColor(.white.opacity(0.75))
             Spacer()
+            Text("\(snapshot.entropyPhase.icon) \(snapshot.entropyPhase.displayName) \(Int(snapshot.entropyValue))")
+                .font(.system(.caption2, design: .monospaced).bold())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(snapshot.entropyPhase == .meltdown ? Color.red.opacity(0.42) : (snapshot.entropyPhase == .volatile ? Color.orange.opacity(0.32) : Color.white.opacity(0.10)))
+                .foregroundColor(snapshot.entropyPhase == .meltdown ? .yellow : .white)
+                .cornerRadius(5)
+            Button {
+                showObservedFacts.toggle()
+                if showObservedFacts { showContractComposer = false }
+            } label: {
+                Text("👁 见闻(\(snapshot.observedFacts.count))")
+            }
+            .buttonStyle(.bordered)
+            .font(.caption2.bold())
+            if let me, me.status == .alive {
+                let pendingCount = snapshot.contracts.filter { $0.counterpartyId == me.id && $0.status == .proposed }.count
+                Button {
+                    showContractComposer.toggle()
+                    if showContractComposer {
+                        showObservedFacts = false
+                        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+                        if contractCounterpartyId.isEmpty, let first = others.first { contractCounterpartyId = first.id }
+                        if contractTargetId.isEmpty, let first = others.first { contractTargetId = first.id }
+                    }
+                } label: {
+                    Text(pendingCount > 0 ? "📜 契约(\(pendingCount))" : "📜 契约")
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .font(.caption2.bold())
+            }
             Button { sound.toggleEnabled() } label: {
                 Image(systemName: sound.isEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
             }
@@ -340,6 +394,151 @@ struct RoundtableCanvasView: View {
                 .font(.system(.headline, design: .monospaced).bold())
                 .foregroundColor(.red)
         }
+    }
+
+    @ViewBuilder
+    private var roundtableIncomingContracts: some View {
+        let pending = snapshot.contracts.filter { $0.counterpartyId == session.localPlayerId && $0.status == .proposed }
+        ForEach(pending) { contract in
+            VStack(alignment: .leading, spacing: 4) {
+                Text("📜 \(contract.proposerName) 抵押契约（\(contract.collateralSummary)）")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.cyan)
+                Text(contract.condition.summary)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.yellow)
+                HStack(spacing: 6) {
+                    Button("签署生效") {
+                        session.send(.respondContract(contractId: contract.id, accept: true))
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.borderedProminent)
+                    .tint(.cyan)
+                    Button("拒") {
+                        session.send(.respondContract(contractId: contract.id, accept: false))
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(8)
+            .background(Color(red: 0.05, green: 0.12, blue: 0.20).opacity(0.95))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.4))
+            .cornerRadius(8)
+        }
+    }
+
+    @ViewBuilder
+    private var roundtableObservedFactsCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("👁 我的主观见闻")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.indigo)
+                Spacer()
+                Button("×") { showObservedFacts = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if snapshot.observedFacts.isEmpty {
+                Text("暂未察觉到关键动静。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                ForEach(snapshot.observedFacts.reversed()) { obs in
+                    HStack(spacing: 4) {
+                        Text(obs.isBlurred ? "🌫" : "👁").font(.system(size: 9.5))
+                        Text("[\(formatRTClock(obs.approxClockSec))] \(obs.subjectLabel)在\(obs.roomLabel)\(obs.verbLabel)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(obs.isBlurred ? .gray : .white)
+                            .lineLimit(2)
+                        Spacer()
+                        Text("\(Int((obs.confidence * 100).rounded()))%")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(obs.confidence >= 0.7 ? .mint : (obs.confidence >= 0.45 ? .yellow : .pink))
+                    }
+                }
+            }
+        }
+        .frame(width: 280)
+        .padding(8)
+        .background(Color(red: 0.06, green: 0.07, blue: 0.14).opacity(0.95))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.8), lineWidth: 1.2))
+        .cornerRadius(8)
+    }
+
+    @ViewBuilder
+    private func roundtableContractComposer(me: PlayerView) -> some View {
+        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+        let myCarried = snapshot.items.filter { $0.location == .player(playerId: me.id) }
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("📜 当庭发起契约")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(.cyan)
+                Spacer()
+                Button("×") { showContractComposer = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if others.isEmpty {
+                Text("暂无可签约对象。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                HStack(spacing: 4) {
+                    Text("对象:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractCounterpartyId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("抵押:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractStakeItemId) {
+                        Text("1★ 信用").tag("")
+                        ForEach(myCarried) { it in Text(it.name).tag(it.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("承诺:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractConditionKind) {
+                        Text("投票给目标").tag("voteFor")
+                        Text("不指控目标").tag("doNotAccuse")
+                        Text("不反对目标").tag("doNotObject")
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("目标:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractTargetId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                Button("当庭发出") {
+                    let partner = contractCounterpartyId.isEmpty ? (others.first?.id ?? "") : contractCounterpartyId
+                    let target = contractTargetId.isEmpty ? partner : contractTargetId
+                    let stake: String? = contractStakeItemId.isEmpty ? nil : contractStakeItemId
+                    session.send(.proposeContract(counterpartyId: partner, stakeItemId: stake, conditionKind: contractConditionKind, targetPlayerId: target))
+                    showContractComposer = false
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+            }
+        }
+        .frame(width: 248)
+        .padding(8)
+        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
+        .cornerRadius(8)
+    }
+
+    private func formatRTClock(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let mins = (total / 60) % 60
+        let secs = total % 60
+        return String(format: "%02d:%02d", mins, secs)
     }
 
     private func compactBanner(_ text: String, bg: Color, stroke: Color) -> some View {
@@ -365,6 +564,61 @@ struct RoundtableCanvasView: View {
     }
 
     @ViewBuilder
+    private func signalOrbsOverlay(center: CGPoint, rx: CGFloat, ry: CGFloat) -> some View {
+        let orbs = Array(snapshot.diffusedSignals.suffix(8))
+        let orbPts = orbs.enumerated().map { idx, _ -> CGPoint in
+            let angle = (Double(idx) / Double(max(1, orbs.count))) * (Double.pi * 2) + Double.pi * 0.15
+            return CGPoint(x: center.x + CGFloat(cos(angle)) * rx, y: center.y + CGFloat(sin(angle)) * ry)
+        }
+        ZStack {
+            Canvas { ctx, _ in
+                for i in 0..<orbs.count {
+                    for j in (i + 1)..<orbs.count {
+                        if InformationDiffusionEngine.isForkContradiction(orbs[i], orbs[j]) {
+                            var path = Path()
+                            path.move(to: orbPts[i])
+                            let mid = CGPoint(x: center.x, y: center.y)
+                            path.addQuadCurve(to: orbPts[j], control: mid)
+                            ctx.stroke(
+                                path,
+                                with: .color(Color.pink.opacity(0.78)),
+                                style: StrokeStyle(lineWidth: 1.8, lineCap: .round, dash: [4, 4])
+                            )
+                        }
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+
+            ForEach(Array(orbs.enumerated()), id: \.element.id) { idx, sig in
+                let isMutated = sig.isMutated || sig.reliability < 0.40
+                let orbColor: Color = isMutated ? .pink : (sig.reliability >= 0.65 ? .cyan : .yellow)
+                let size: CGFloat = 10.0 + CGFloat(sig.reliability) * 6.0
+                Circle()
+                    .fill(orbColor.opacity(0.88))
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Circle()
+                            .stroke(Color.white.opacity(0.75), lineWidth: sig.hopCount > 0 ? 1.5 : 0.8)
+                    )
+                    .shadow(color: orbColor.opacity(isMutated ? 0.9 : 0.55), radius: isMutated ? 8 : 4)
+                    .position(orbPts[idx])
+                    .onTapGesture {
+                        guard me?.status == .alive else { return }
+                        SoundManager.shared.play(.click, volume: 0.6)
+                        session.send(.relaySignal(signalId: sig.id, intent: .faithful, overrideRoomId: nil))
+                    }
+                    .onLongPressGesture(minimumDuration: 0.45) {
+                        guard me?.status == .alive else { return }
+                        let altRoom = scenario.map.rooms.first(where: { $0.id != sig.roomId })?.id
+                        SoundManager.shared.play(.paperWhoosh, volume: 0.72)
+                        session.send(.relaySignal(signalId: sig.id, intent: .spin, overrideRoomId: altRoom))
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func seatView(for p: PlayerView, isHovered: Bool) -> some View {
         let role = scenario.meta.roles.first(where: { $0.id == p.roleId })
         let suspicion = snapshot.roundtable?.suspicionScores[p.id] ?? 0
@@ -372,8 +626,12 @@ struct RoundtableCanvasView: View {
         let isSpeaking = voice.speakingPlayerIds.contains(p.id)
         let isSelected = (selectedSuspectId == p.id)
         let expr: PortraitExpression = p.stains.contains(.clownNose) ? .clown : ((suspicion >= 50 || voteCount >= 2) ? .sweating : .normal)
-        let ringColor: Color = isHovered ? .yellow : (isSpeaking ? .green : (suspicion >= 70 ? .red : (isSelected ? .orange : .white.opacity(0.25))))
+        let isAnchored = (snapshot.anchoredTargetId == p.id)
+        let hasCrowdHeat = p.crowdHeat > 0.15 || isAnchored
+        let ringColor: Color = isHovered ? .yellow : (isSpeaking ? .green : (isAnchored ? .red : (hasCrowdHeat ? .orange : (suspicion >= 70 ? .red : (isSelected ? .orange : .white.opacity(0.25))))))
         let silenced = me?.silencedAgainstPlayerIds.contains(p.id) == true
+        let focusRatio = max(0.0, min(1.0, p.focus / ScarcityEngine.maxFocus))
+        let litFocusPips = Int((focusRatio * 3.0).rounded(.up))
 
         VStack(spacing: 3) {
             ZStack(alignment: .topTrailing) {
@@ -383,7 +641,11 @@ struct RoundtableCanvasView: View {
                         .resizable()
                         .frame(width: 56, height: 56)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ringColor, lineWidth: isHovered ? 3.5 : 2))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(ringColor, lineWidth: isHovered ? 3.5 : (isAnchored ? 3.0 : (hasCrowdHeat ? 2.5 : 2.0)))
+                        )
+                        .shadow(color: hasCrowdHeat ? (isAnchored ? .red.opacity(0.65) : .orange.opacity(0.45 * p.crowdHeat)) : .clear, radius: isAnchored ? 10 : 6)
                 }
                 if voteCount > 0 {
                     Text("\(voteCount)票")
@@ -413,6 +675,15 @@ struct RoundtableCanvasView: View {
                             .foregroundColor(idx < p.credibility ? .yellow : .gray.opacity(0.6))
                     }
                 }
+                if p.id == session.localPlayerId && p.status == .alive {
+                    HStack(spacing: 1.5) {
+                        ForEach(0..<3, id: \.self) { idx in
+                            Circle()
+                                .fill(idx < litFocusPips ? (focusRatio < 0.3 ? Color.red : (focusRatio < 0.6 ? Color.yellow : Color.cyan)) : Color.gray.opacity(0.35))
+                                .frame(width: 4.5, height: 4.5)
+                        }
+                    }
+                }
                 if p.credibility == 0 {
                     Text("📣破产")
                         .font(.system(size: 7.5, weight: .black))
@@ -428,17 +699,45 @@ struct RoundtableCanvasView: View {
                         .foregroundColor(.pink)
                         .lineLimit(1)
                 }
+                if !p.traceKinds.isEmpty {
+                    Text("🧬")
+                        .font(.system(size: 8))
+                        .onTapGesture {
+                            guard let me, me.status == .alive, p.id != me.id else { return }
+                            SoundManager.shared.play(.click, volume: 0.65)
+                            session.send(.compareLineage(catA: "player", idA: me.id, catB: "player", idB: p.id))
+                        }
+                }
+                if let hex = p.lineageColorHex {
+                    Circle()
+                        .fill(Color(nsColor: PixelArtFactory.color(hex: hex)))
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(Color.white.opacity(0.75), lineWidth: 0.8))
+                        .onTapGesture {
+                            guard let me, me.status == .alive, p.id != me.id else { return }
+                            SoundManager.shared.play(.click, volume: 0.65)
+                            session.send(.compareLineage(catA: "player", idA: me.id, catB: "player", idB: p.id))
+                        }
+                }
             }
 
             if p.status == .alive && me?.status == .alive {
-                Button(silenced ? "🤐封口" : "投他") {
-                    session.send(.castVote(targetPlayerId: p.id))
-                    SoundManager.shared.play(.click, volume: 0.7)
+                HStack(spacing: 4) {
+                    Button(silenced ? "🤐封口" : "投他") {
+                        session.send(.castVote(targetPlayerId: p.id))
+                        SoundManager.shared.play(.click, volume: 0.7)
+                    }
+                    .font(.system(size: 9, weight: .bold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(silenced ? .gray : .red)
+                    .disabled(silenced)
+                    Button("🔎") {
+                        session.send(.inspectEntityTraces(category: "player", entityId: p.id))
+                        SoundManager.shared.play(.click, volume: 0.55)
+                    }
+                    .font(.system(size: 8.5))
+                    .buttonStyle(.bordered)
                 }
-                .font(.system(size: 9, weight: .bold))
-                .buttonStyle(.borderedProminent)
-                .tint(silenced ? .gray : .red)
-                .disabled(silenced)
             } else {
                 Text(p.status == .jailed ? "⛓禁闭" : "👻已故")
                     .font(.system(size: 9))
@@ -447,6 +746,10 @@ struct RoundtableCanvasView: View {
         }
         .padding(6)
         .background(isHovered ? Color.yellow.opacity(0.24) : Color.black.opacity(0.68))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(hasCrowdHeat ? (isAnchored ? Color.red.opacity(0.75) : Color.orange.opacity(0.55 * p.crowdHeat)) : Color.clear, lineWidth: isAnchored ? 2.0 : 1.4)
+        )
         .cornerRadius(10)
         .scaleEffect(isHovered ? 1.12 : 1.0)
         .onTapGesture { selectedSuspectId = p.id }

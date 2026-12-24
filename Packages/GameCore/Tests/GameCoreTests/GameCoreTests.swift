@@ -873,7 +873,7 @@ struct GameCoreTests {
         #expect(smearRes.accepted)
         #expect(await engine.playerState(id: "p1")?.stains.contains(.syrupHand) == true)
         #expect(await engine.playerState(id: "p1")?.stats.forgeriesCount == 1)
-        let snapWorld = await engine.snapshot(for: "p1")
+        let snapWorld = await engine.snapshot(for: "p2")
         #expect(snapWorld.decals.contains { $0.kind == "fakeBlood" })
 
         _ = await engine.handleCommand(.ringBell, from: "p1")
@@ -1029,8 +1029,7 @@ struct GameCoreTests {
         for _ in 0..<15 { await engine.tick(dt: 0.05) }
         #expect((await engine.snapshot(for: thirdId)).privateMessages.contains { $0.message.contains("幽灵纸飞机") })
 
-        // 3. Ghost boo nearest -> spooks thirdId. Move the killer out of scare range first.
-        await engine.teleportForTesting(playerId: killerId, x: 1272, y: 228)
+        // 3. Ghost boo nearest -> spooks thirdId
         let booRes = await engine.handleCommand(.ghostBooNearest, from: victimId)
         #expect(booRes.accepted)
         #expect((await engine.snapshot(for: thirdId)).players.first(where: { $0.id == thirdId })?.isSpooked == true)
@@ -1395,5 +1394,389 @@ struct GameCoreTests {
         #expect(NightModifier.stormEcho.decalDecayMultiplier < 1.0)
         #expect(NightModifier.fakeBloodParty.extraFakeBloodPacks >= 2)
         #expect(NightModifier.classic.extraFakeBloodPacks == 0)
+    }
+
+    @Test("ContactTransferEngine transfers traces symmetrically from higher to lower intensity and decays over time")
+    func testContactTransferEngine() {
+        let bloodyHand = [SurfaceTrace(kind: "blood", intensity: 0.9, sourceActorId: "p1", appliedAt: 10)]
+        let cleanDoor: [SurfaceTrace] = []
+        let res = ContactTransferEngine.transfer(tracesA: bloodyHand, tracesB: cleanDoor, transferRate: 0.5, now: 12)
+        #expect(res.transferredKinds.contains("blood"))
+        #expect((res.updatedB.first?.intensity ?? 0) > 0.3)
+        #expect((res.updatedA.first?.intensity ?? 1) < 0.9)
+
+        let decayed = ContactTransferEngine.decay(res.updatedB, dt: 200, decayPerSecond: 0.01)
+        #expect(decayed.isEmpty)
+    }
+
+    @Test("RiskRewardEngine trades speed for noise/trace/stress exposure across urgency stances")
+    func testRiskRewardEngine() {
+        let stealth = RiskRewardEngine.evaluate(baseDuration: 10, baseNoiseRadius: 120, urgency: .stealth, entropy: 20)
+        let rushed = RiskRewardEngine.evaluate(baseDuration: 10, baseNoiseRadius: 120, urgency: .rushed, entropy: 60)
+        #expect(rushed.speedMultiplier > stealth.speedMultiplier)
+        #expect(rushed.effectiveNoiseRadius > stealth.effectiveNoiseRadius)
+        #expect(rushed.traceTransferMultiplier > stealth.traceTransferMultiplier)
+        #expect(rushed.effectiveDuration < stealth.effectiveDuration)
+        #expect(stealth.stressDelta < 0 && rushed.stressDelta > 0)
+    }
+
+    @Test("ObservationEngine blurs facts deterministically under distance, occlusion, darkness, and entropy")
+    func testObservationEngineFiltering() {
+        let fact = WorldFact(id: "f_obs", subjectPlayerId: "p2", subjectName: "嫌疑人B", verb: .tamperedTime, roomId: "r1", roomName: "书房", displayedClockSec: 120, realClockSec: 120, isPublic: true)
+        let clear = ObservationEngine.filterFact(fact, observerId: "p1", distance: 40, isOccluded: false, isDark: false, observerStress: 0, observerCredibility: 3, entropy: 0)
+        let foggy = ObservationEngine.filterFact(fact, observerId: "p1", distance: 520, isOccluded: true, isDark: true, observerStress: 80, observerCredibility: 0, entropy: 90)
+        #expect(clear.confidence > foggy.confidence)
+        #expect(!clear.isBlurred && foggy.isBlurred)
+        #expect(foggy.subjectLabel == "模糊身影")
+        // Deterministic across repeated calls
+        let foggy2 = ObservationEngine.filterFact(fact, observerId: "p1", distance: 520, isOccluded: true, isDark: true, observerStress: 80, observerCredibility: 0, entropy: 90)
+        #expect(foggy.approxClockSec == foggy2.approxClockSec)
+    }
+
+    @Test("EntropyEngine shifts phases and global physics smoothly based on chaos events")
+    func testEntropyEngineDynamics() {
+        var e = 10.0
+        #expect(EntropyEngine.phase(for: e) == .calm)
+        e = EntropyEngine.applyEvent(.kill, to: e)
+        e = EntropyEngine.applyEvent(.blackout, to: e)
+        e = EntropyEngine.applyEvent(.contractBreach, to: e)
+        #expect(EntropyEngine.phase(for: e) == .tense || EntropyEngine.phase(for: e) == .volatile)
+        let calmMods = EntropyEngine.modifiers(for: 10)
+        let chaosMods = EntropyEngine.modifiers(for: 90)
+        #expect(chaosMods.soundMultiplier > calmMods.soundMultiplier)
+        #expect(chaosMods.suspicionGainMultiplier > calmMods.suspicionGainMultiplier)
+        #expect(chaosMods.decalDecayMultiplier < calmMods.decalDecayMultiplier)
+    }
+
+    @Test("ContractEngine automatically detects vote, accusation, and objection breaches")
+    func testContractEngineBreachSettlement() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Promiser", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Partner")
+        _ = await engine.registerPlayer(id: "p3", displayName: "Target")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p3")
+
+        _ = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: nil, conditionKind: "voteFor", targetPlayerId: "p3"), from: "p1")
+        let snap1 = await engine.snapshot(for: "p2")
+        guard let c = snap1.contracts.first else {
+            #expect(Bool(false), "Expected proposed contract")
+            return
+        }
+        _ = await engine.handleCommand(.respondContract(contractId: c.id, accept: true), from: "p2")
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        // p1 breaks promise by voting for p2 instead of p3 -> credibility cracks from 3 to 2!
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "p2"), from: "p1")
+        #expect(await engine.playerState(id: "p1")?.credibility == 2)
+        let after = await engine.snapshot(for: "p2")
+        #expect(after.contracts.first?.status == .breached)
+    }
+
+    @Test("Entity trace inspect/scrub enforces proximity, blocks fog-of-war leaks, and clears residues cleanly")
+    func testEntityTraceInspectAndScrubLoop() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p3")
+
+        // Pick up a clean floor item using its initial floor coordinates, then smear fake blood to create real traces
+        let cleanFloor = pack.meta.items.compactMap { def -> (id: String, x: Double, y: Double)? in
+            guard !def.tags.contains("murderWeapon"), !def.tags.contains("bloody"),
+                  case .floor(_, let x, let y) = def.initialLocation else { return nil }
+            return (def.id, x, y)
+        }.first
+        guard let floorItem = cleanFloor else {
+            #expect(Bool(false), "Expected at least one clean floor item in scenario")
+            return
+        }
+        await engine.teleportForTesting(playerId: "p1", x: floorItem.x, y: floorItem.y)
+        let picked = await engine.handleCommand(.pickupItem(itemId: floorItem.id), from: "p1")
+        #expect(picked.accepted)
+        let smeared = await engine.handleCommand(.smearFakeBlood(itemId: floorItem.id, overApplied: false), from: "p1")
+        #expect(smeared.accepted)
+
+        // Move p2 far away from p1: fog-of-war must hide p1's trace AND reject remote inspect/scrub!
+        await engine.teleportForTesting(playerId: "p2", x: pack.map.worldWidth - 60, y: pack.map.worldHeight - 60)
+        let p1Snap = await engine.snapshot(for: "p1")
+        let p2Snap = await engine.snapshot(for: "p2")
+        #expect(p1Snap.traceSummaryByKey["player:p1"] != nil)
+        #expect(p2Snap.traceSummaryByKey["player:p1"] == nil)
+
+        let remoteInspect = await engine.handleCommand(.inspectEntityTraces(category: "player", entityId: "p1"), from: "p2")
+        #expect(!remoteInspect.accepted)
+        let remoteScrub = await engine.handleCommand(.scrubEntityTraces(category: "player", entityId: "p1"), from: "p2")
+        #expect(!remoteScrub.accepted)
+
+        // Self inspect & scrub succeeds and removes trace from snapshot
+        let selfInspect = await engine.handleCommand(.inspectEntityTraces(category: "player", entityId: "p1"), from: "p1")
+        #expect(selfInspect.accepted)
+        let selfScrub = await engine.handleCommand(.scrubEntityTraces(category: "player", entityId: "p1"), from: "p1")
+        #expect(selfScrub.accepted)
+        #expect(await engine.snapshot(for: "p1").traceSummaryByKey["player:p1"] == nil)
+    }
+
+    @Test("Contract proposal rejects duplicates/double-stakes/0-star stakes and fulfills unbreached round promises")
+    func testContractValidationAndRoundtableFulfillment() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p3")
+
+        let first = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: nil, conditionKind: "doNotAccuse", targetPlayerId: "p3"), from: "p1")
+        #expect(first.accepted)
+        let dup = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: nil, conditionKind: "doNotAccuse", targetPlayerId: "p3"), from: "p1")
+        #expect(!dup.accepted)
+
+        guard let cid = await engine.snapshot(for: "p2").contracts.first?.id else {
+            #expect(Bool(false), "Expected proposed contract")
+            return
+        }
+        _ = await engine.handleCommand(.respondContract(contractId: cid, accept: true), from: "p2")
+
+        // Double-staking the same carried item must be rejected
+        let stakeFloor = pack.meta.items.compactMap { def -> (id: String, x: Double, y: Double)? in
+            guard case .floor(_, let x, let y) = def.initialLocation else { return nil }
+            return (def.id, x, y)
+        }.first
+        guard let item = stakeFloor else {
+            #expect(Bool(false), "Expected at least one floor item in scenario")
+            return
+        }
+        await engine.teleportForTesting(playerId: "p1", x: item.x, y: item.y)
+        _ = await engine.handleCommand(.pickupItem(itemId: item.id), from: "p1")
+        let stake1 = await engine.handleCommand(.proposeContract(counterpartyId: "p3", stakeItemId: item.id, conditionKind: "doNotObject", targetPlayerId: "p2"), from: "p1")
+        #expect(stake1.accepted)
+        let stake2 = await engine.handleCommand(.proposeContract(counterpartyId: "p2", stakeItemId: item.id, conditionKind: "voteFor", targetPlayerId: "p3"), from: "p1")
+        #expect(!stake2.accepted)
+
+        // Complete a clean roundtable without accusing p3 -> doNotAccuse settles as .fulfilled
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "skip"), from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "skip"), from: "p2")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: "skip"), from: "p3")
+        let settled = await engine.snapshot(for: "p1").contracts.first(where: { $0.id == cid })
+        #expect(settled?.status == .fulfilled)
+    }
+
+    @Test("Causal replay summary is generated at match conclusion with entropy, trace, distortion, and contract entries")
+    func testEntropyAndCausalReplaySummary() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p3")
+
+        _ = await engine.handleCommand(.setActionUrgency(urgency: .rushed), from: "p1")
+        _ = await engine.handleCommand(.tossDistraction(worldX: 160, worldY: 160), from: "p1")
+        let preVoteEntropy = await engine.snapshot(for: "p1").entropyValue
+        #expect(preVoteEntropy > 10.0)
+
+        // Vote out whoever is the killer so match cleanly concludes to replaySummary
+        var killerId = "p1"
+        for pid in ["p1", "p2", "p3"] {
+            if await engine.playerState(id: pid)?.isKiller == true {
+                killerId = pid
+                break
+            }
+        }
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: killerId), from: "p1")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: killerId), from: "p2")
+        _ = await engine.handleCommand(.castVote(targetPlayerId: killerId), from: "p3")
+
+        let endSnap = await engine.snapshot(for: "p1")
+        #expect(endSnap.phase == .replaySummary)
+        guard let replay = endSnap.replay else {
+            #expect(Bool(false), "Expected replay log at match conclusion")
+            return
+        }
+        #expect(replay.causalSummary.count == 4)
+        #expect(replay.causalSummary[0].contains("峰值熵值"))
+        #expect(replay.causalSummary[3].contains("契约博弈"))
+    }
+
+    @Test("ForensicLineageEngine tracks same-source matching, contamination purity drop, forgery coverage, and aging")
+    func testForensicLineageEngine() {
+        let blood = ForensicLineageEngine.makeSample(lineageId: "lin_alpha", kind: "blood", originActorId: "p1", purity: 1.0, now: 10)
+        let doorStack = ForensicLineageEngine.layerSample(blood, onto: [])
+        let itemStack = ForensicLineageEngine.layerSample(blood, onto: [])
+        let cleanMatch = ForensicLineageEngine.compare(samplesA: doorStack, samplesB: itemStack)
+        #expect(cleanMatch?.isSameSource == true)
+        #expect(cleanMatch?.isContaminated == false)
+        #expect(cleanMatch?.hasHiddenLayer == false)
+
+        // Covering real blood with fakeBlood degrades purity and marks the underlying real layer covered!
+        let fake = ForensicLineageEngine.makeSample(lineageId: "lin_fake", kind: "fakeBlood", originActorId: "p1", purity: 1.0, now: 12)
+        let contaminatedStack = ForensicLineageEngine.layerSample(fake, onto: doorStack)
+        let hiddenMatch = ForensicLineageEngine.compare(samplesA: contaminatedStack, samplesB: itemStack)
+        #expect(hiddenMatch?.hasHiddenLayer == true)
+        #expect((hiddenMatch?.similarity ?? 1.0) < (cleanMatch?.similarity ?? 0.0))
+
+        // Aging removes stale samples eventually
+        let aged = ForensicLineageEngine.stepFreshness(doorStack, dt: 400, entropy: 10)
+        #expect(aged.isEmpty)
+    }
+
+    @Test("GroupDynamicsEngine produces anchoring, bandwagon inertia, cry-wolf fatigue, and pile-on backlash")
+    func testGroupDynamicsEngine() {
+        let state0 = GroupDynamicsState()
+        let first = GroupDynamicsEngine.evaluateAccusation(baseDelta: 20, accuserId: "p1", accuserCredibility: 3, targetId: "t1", state: state0)
+        #expect(first.updatedState.anchoredTargetId == "t1")
+        #expect(first.effectiveDelta == 20)
+
+        // Second distinct accuser piling onto anchored target gets both anchor + bandwagon boost!
+        let bandwagon = GroupDynamicsEngine.evaluateAccusation(baseDelta: 20, accuserId: "p2", accuserCredibility: 2, targetId: "t1", state: first.updatedState)
+        #expect(bandwagon.effectiveDelta > first.effectiveDelta)
+        #expect(GroupDynamicsEngine.targetHeat(for: "t1", state: bandwagon.updatedState) > 0.5)
+
+        // Spamming accusations by same actor triggers cry-wolf fatigue
+        let spam1 = GroupDynamicsEngine.evaluateAccusation(baseDelta: 20, accuserId: "p1", accuserCredibility: 3, targetId: "t2", state: bandwagon.updatedState)
+        let spam2 = GroupDynamicsEngine.evaluateAccusation(baseDelta: 20, accuserId: "p1", accuserCredibility: 3, targetId: "t2", state: spam1.updatedState)
+        #expect(spam2.fatigueMultiplier < 1.0)
+
+        // Exonerating anchored target triggers backlash against all instigators
+        let backlash = GroupDynamicsEngine.evaluateBacklash(clearedTargetId: "t1", state: bandwagon.updatedState)
+        #expect(backlash.instigatorIds.count == 2)
+        #expect(backlash.shouldCrackLeadCredibility)
+        #expect(backlash.suspicionPenalty >= 23)
+    }
+
+    @Test("InformationDiffusionEngine degrades reliability per hop and detects forked contradictions on spin")
+    func testInformationDiffusionEngine() {
+        let fact = WorldFact(id: "f_diff", subjectPlayerId: "p2", subjectName: "嫌疑人B", verb: .tamperedTime, roomId: "study", roomName: "书房", displayedClockSec: 120, realClockSec: 120, isPublic: true)
+        let obs = ObservedFact(id: "obs_diff", factId: "f_diff", subjectLabel: "嫌疑人B", verbLabel: "篡改时间", roomLabel: "书房", approxClockSec: 120, confidence: 0.92, isBlurred: false)
+        let seed = InformationDiffusionEngine.seed(from: obs, fact: fact, observerId: "p1")
+        let honestRelay = InformationDiffusionEngine.relay(seed, via: "p3", intent: .faithful, entropy: 15)
+        let spinRelay = InformationDiffusionEngine.relay(seed, via: "p4", intent: .spin, entropy: 15, overrideRoomId: "kitchen")
+        #expect(honestRelay.hopCount == 1)
+        #expect(honestRelay.reliability < seed.reliability)
+        #expect(spinRelay.isMutated)
+        #expect(spinRelay.roomId == "kitchen")
+        #expect(InformationDiffusionEngine.isForkContradiction(honestRelay, spinRelay))
+    }
+
+    @Test("ScarcityEngine enforces focus budget, stance-based regeneration, and deduction refunds")
+    func testScarcityEngine() {
+        let start = ScarcityEngine.startingFocus
+        #expect(ScarcityEngine.canAfford(current: start, kind: .lineageCompare, entropy: 10))
+        guard let spent = ScarcityEngine.spend(current: start, kind: .plantOrForge, entropy: 10) else {
+            #expect(Bool(false), "Expected player to afford plantOrForge")
+            return
+        }
+        #expect(spent < start)
+        #expect(ScarcityEngine.spend(current: 5, kind: .snapPhoto, entropy: 10) == nil)
+
+        let calmRegen = ScarcityEngine.stepRecovery(current: 40, urgency: .stealth, isBlackout: false, dt: 2.0)
+        let rushedRegen = ScarcityEngine.stepRecovery(current: 40, urgency: .rushed, isBlackout: false, dt: 2.0)
+        #expect(calmRegen > rushedRegen)
+        #expect(ScarcityEngine.refundForDeduction(current: 90, amount: 22) == ScarcityEngine.maxFocus)
+    }
+
+    @Test("DominoReactionEngine triggers emergent physical chain reactions purely from state tags")
+    func testDominoReactionEngine() {
+        let slipTriggers = DominoReactionEngine.evaluate(
+            actorTags: ["blood"],
+            environmentTags: ["dark"],
+            targetTags: [],
+            urgency: .rushed,
+            stress: 30,
+            entropy: 25
+        )
+        #expect(slipTriggers.contains { $0.kind == .slipAndSpill })
+
+        let doorTriggers = DominoReactionEngine.evaluate(
+            actorTags: ["soot"],
+            environmentTags: ["crowded", "contact"],
+            targetTags: ["lockedDoor"],
+            urgency: .rushed,
+            stress: 80,
+            entropy: 75
+        )
+        #expect(doorTriggers.contains { $0.kind == .doorLatchDamaged && $0.damagesDoor })
+        #expect(doorTriggers.contains { $0.kind == .residueAmplified })
+        #expect(doorTriggers.contains { $0.kind == .smokeAlarmAlert })
+        #expect(doorTriggers.contains { $0.kind == .panicContagion })
+    }
+
+    @Test("End-to-end closed loop: focus spending/recovery, same-source compareLineage, self-compare guard, and spin relaySignal")
+    func testClosedLoopFiveNewEnginesEndToEnd() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "A", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "B")
+        _ = await engine.registerPlayer(id: "p3", displayName: "C")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p3")
+
+        // 1. Focus spending on precision actions (smearFakeBlood + tossDistraction)
+        let f0 = await engine.playerState(id: "p1")?.focus ?? 0
+        #expect(f0 == ScarcityEngine.startingFocus)
+        let cleanFloor = pack.meta.items.compactMap { def -> (id: String, x: Double, y: Double)? in
+            guard !def.tags.contains("murderWeapon"), !def.tags.contains("bloody"),
+                  case .floor(_, let x, let y) = def.initialLocation else { return nil }
+            return (def.id, x, y)
+        }.first
+        guard let item = cleanFloor else {
+            #expect(Bool(false), "Expected clean floor item")
+            return
+        }
+        await engine.teleportForTesting(playerId: "p1", x: item.x, y: item.y)
+        _ = await engine.handleCommand(.pickupItem(itemId: item.id), from: "p1")
+        let smeared = await engine.handleCommand(.smearFakeBlood(itemId: item.id, overApplied: true), from: "p1")
+        #expect(smeared.accepted)
+        let fAfterSmear = await engine.playerState(id: "p1")?.focus ?? 100
+        #expect(fAfterSmear < f0)
+
+        // 2. Self-compare is rejected without spending focus
+        let selfCompare = await engine.handleCommand(.compareLineage(catA: "player", idA: "p1", catB: "player", idB: "p1"), from: "p1")
+        #expect(!selfCompare.accepted)
+        #expect(await engine.playerState(id: "p1")?.focus == fAfterSmear)
+
+        // 3. Same-source compareLineage after dropping smeared item matches & refunds focus
+        _ = await engine.handleCommand(.dropItem(itemId: item.id), from: "p1")
+        let compareRes = await engine.handleCommand(.compareLineage(catA: "player", idA: "p1", catB: "item", idB: item.id), from: "p1")
+        #expect(compareRes.accepted)
+        #expect(compareRes.message?.contains("同源匹配") == true)
+        #expect(await engine.snapshot(for: "p1").matchedLineageKeys.contains("player:p1"))
+
+        // 4. Seed a diffusedSignal via clock tamper & spin-relay it in roundtable
+        await engine.teleportForTesting(playerId: "p2", x: pack.map.worldWidth - 60, y: pack.map.worldHeight - 60)
+        if let clock = pack.map.fixtures.first(where: { $0.hasCapability(.clockTamper) }) {
+            await engine.teleportForTesting(playerId: "p1", x: clock.x, y: clock.y)
+            _ = await engine.handleCommand(.tamperClock(fixtureId: clock.id), from: "p1")
+        }
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        let rtSnap = await engine.snapshot(for: "p2")
+        if let sig = rtSnap.diffusedSignals.first {
+            let altRoom = pack.map.rooms.first(where: { $0.id != sig.roomId })?.id
+            let relayRes = await engine.handleCommand(.relaySignal(signalId: sig.id, intent: .spin, overrideRoomId: altRoom), from: "p2")
+            #expect(relayRes.accepted)
+            let afterRelay = await engine.snapshot(for: "p2")
+            #expect(afterRelay.diffusedSignals.contains { $0.isMutated && $0.hopCount >= 1 })
+        }
+
+        // 5. Passive tick recovers focus
+        let beforeTick = await engine.playerState(id: "p1")?.focus ?? 0
+        for _ in 0..<20 { await engine.tick(dt: 0.1) }
+        #expect((await engine.playerState(id: "p1")?.focus ?? 0) > beforeTick)
     }
 }

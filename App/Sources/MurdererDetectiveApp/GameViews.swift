@@ -52,6 +52,11 @@ struct SpriteKitWorldView: NSViewRepresentable {
     let onFakeShoeCover: () -> Void
     let onGhostBoo: () -> Void
     let onTossDistraction: (Double, Double) -> Void
+    let onClickPickupItem: (String) -> Void
+    let onClickTakeFromContainer: (String, String) -> Void
+    let onClickDoor: (String, Bool) -> Void
+    let onClickFixture: (FixtureDef) -> Void
+    let onCompareLineage: (String, String, String, String) -> Void
 
     func makeNSView(context: Context) -> FocusableSKView {
         let view = FocusableSKView()
@@ -95,6 +100,11 @@ struct SpriteKitWorldView: NSViewRepresentable {
         scene.onFakeShoeCover = onFakeShoeCover
         scene.onGhostBoo = onGhostBoo
         scene.onTossDistraction = onTossDistraction
+        scene.onClickPickupItem = onClickPickupItem
+        scene.onClickTakeFromContainer = onClickTakeFromContainer
+        scene.onClickDoor = onClickDoor
+        scene.onClickFixture = onClickFixture
+        scene.onCompareLineage = onCompareLineage
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -310,6 +320,8 @@ struct GameContainerView: View {
     @State private var hadLastBreath: Bool = false
     @State private var smearBloodItem: EvidenceItem?
     @State private var tamperPolaroidCard: LeverageCard?
+    @State private var activeClockFixture: FixtureDef?
+    @State private var activePowerFixture: FixtureDef?
     @State private var sceneHolder = WorldSceneHolder()
     @State private var selectedGhostNoteIndex: Int = 0
     @State private var ghostSelectedRoom: String = ""
@@ -318,6 +330,13 @@ struct GameContainerView: View {
     @State private var isViewfinderOn: Bool = false
     @State private var draggingPocketItem: EvidenceItem? = nil
     @State private var pocketDragLocation: CGPoint = .zero
+    @State private var showObservedFacts: Bool = false
+    @State private var showTracePanel: Bool = false
+    @State private var showContractComposer: Bool = false
+    @State private var contractCounterpartyId: String = ""
+    @State private var contractStakeItemId: String = ""
+    @State private var contractConditionKind: String = "voteFor"
+    @State private var contractTargetId: String = ""
 
     init(session: GameSessionController, snapshot: GameSnapshot, scenario: ScenarioPack) {
         self.session = session
@@ -378,6 +397,35 @@ struct GameContainerView: View {
                         .foregroundColor(.cyan)
                 }
 
+                Text("\(snapshot.entropyPhase.icon) \(snapshot.entropyPhase.displayName) \(Int(snapshot.entropyValue))")
+                    .font(.system(.caption2, design: .monospaced).bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(snapshot.entropyPhase == .meltdown ? Color.red.opacity(0.42) : (snapshot.entropyPhase == .volatile ? Color.orange.opacity(0.32) : Color.white.opacity(0.10)))
+                    .foregroundColor(snapshot.entropyPhase == .meltdown ? .yellow : .white)
+                    .cornerRadius(5)
+
+                if let me, me.status == .alive, snapshot.phase == .freeRoam {
+                    Button {
+                        session.send(.setActionUrgency(urgency: me.urgency.next))
+                    } label: {
+                        Text("\(me.urgency.icon) \(me.urgency.displayName)")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(me.urgency == .rushed ? Color.red.opacity(0.30) : (me.urgency == .stealth ? Color.mint.opacity(0.24) : Color.white.opacity(0.12)))
+                            .foregroundColor(me.urgency == .rushed ? .orange : (me.urgency == .stealth ? .mint : .white))
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+
+                    if me.stress >= 20 {
+                        Text("💓\(Int(me.stress))")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .foregroundColor(me.stress >= 65 ? .red : .pink)
+                    }
+                }
+
                 if snapshot.isEavesdropping {
                     Text("👂 贴门偷听")
                         .font(.system(.caption2, design: .monospaced).bold())
@@ -397,6 +445,71 @@ struct GameContainerView: View {
                         .background(cd > 0 ? Color.gray.opacity(0.24) : Color.cyan.opacity(0.22))
                         .foregroundColor(cd > 0 ? .gray : .cyan)
                         .cornerRadius(5)
+
+                    if !me.traceKinds.isEmpty {
+                        Button {
+                            session.send(.scrubEntityTraces(category: "player", entityId: me.id))
+                        } label: {
+                            Text("🧬 \(me.traceKinds.joined(separator: "·")) 擦净")
+                                .font(.system(.caption2, design: .monospaced).bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Color.pink.opacity(0.30))
+                                .foregroundColor(.pink)
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        showObservedFacts.toggle()
+                        if showObservedFacts { showTracePanel = false; showContractComposer = false }
+                    } label: {
+                        Text("👁 见闻(\(snapshot.observedFacts.count))")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(showObservedFacts ? Color.indigo.opacity(0.55) : Color.white.opacity(0.12))
+                            .foregroundColor(.white)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+
+                    if !snapshot.traceSummaryByKey.isEmpty {
+                        Button {
+                            showTracePanel.toggle()
+                            if showTracePanel { showObservedFacts = false; showContractComposer = false }
+                        } label: {
+                            Text("🔎 痕(\(snapshot.traceSummaryByKey.count))")
+                                .font(.system(.caption2, design: .monospaced).bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(showTracePanel ? Color.red.opacity(0.45) : Color.white.opacity(0.12))
+                                .foregroundColor(.pink)
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        showContractComposer.toggle()
+                        if showContractComposer {
+                            showObservedFacts = false
+                            showTracePanel = false
+                            let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+                            if contractCounterpartyId.isEmpty, let first = others.first { contractCounterpartyId = first.id }
+                            if contractTargetId.isEmpty, let first = others.first { contractTargetId = first.id }
+                        }
+                    } label: {
+                        Text("📜 契约")
+                            .font(.system(.caption2, design: .monospaced).bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(showContractComposer ? Color.cyan.opacity(0.45) : Color.cyan.opacity(0.20))
+                            .foregroundColor(.cyan)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Spacer()
@@ -495,7 +608,26 @@ struct GameContainerView: View {
                         onProposePact: performProposePact,
                         onFakeShoeCover: performFakeShoeCover,
                         onGhostBoo: { session.send(.ghostBooNearest) },
-                        onTossDistraction: { wx, wy in session.send(.tossDistraction(worldX: wx, worldY: wy)) }
+                        onTossDistraction: { wx, wy in session.send(.tossDistraction(worldX: wx, worldY: wy)) },
+                        onClickPickupItem: { itemId in session.send(.pickupItem(itemId: itemId)) },
+                        onClickTakeFromContainer: { itemId, containerId in
+                            session.send(.takeItemFromContainer(itemId: itemId, containerId: containerId))
+                        },
+                        onClickDoor: { doorId, lock in session.send(.toggleDoor(doorId: doorId, lock: lock)) },
+                        onClickFixture: { f in
+                            if f.hasCapability(.clockTamper) {
+                                activeClockFixture = f
+                            } else if f.hasCapability(.powerSwitch) {
+                                activePowerFixture = f
+                            } else if f.hasCapability(.meetingBell) {
+                                session.send(.ringBell)
+                            } else if f.hasCapability(.disguiseStation) {
+                                session.send(.swapShoes(fixtureId: f.id))
+                            }
+                        },
+                        onCompareLineage: { catA, idA, catB, idB in
+                            session.send(.compareLineage(catA: catA, idA: idA, catB: catB, idB: idB))
+                        }
                     )
 
                     // Top-Left: Compact Role & Collapsible Secret-Task Chip
@@ -533,11 +665,22 @@ struct GameContainerView: View {
                         }
                     }
 
-                    // Top-Right: Incoming Blackmail / Pact Alert Badges
+                    // Top-Right: Incoming Blackmail / Pact / Contract Alert Badges + Universal Panels
                     VStack {
                         HStack(alignment: .top) {
                             Spacer()
-                            compactIncomingAlerts
+                            VStack(alignment: .trailing, spacing: 6) {
+                                compactIncomingAlerts
+                                if showObservedFacts {
+                                    observedFactsCard
+                                }
+                                if showTracePanel {
+                                    entityTracePanelCard
+                                }
+                                if showContractComposer, let me {
+                                    contractComposerCard(me: me)
+                                }
+                            }
                         }
                         Spacer()
                     }
@@ -648,6 +791,25 @@ struct GameContainerView: View {
                                 tamperPolaroidCard = nil
                             },
                             onCancel: { tamperPolaroidCard = nil }
+                        )
+                    } else if let clockFix = activeClockFixture {
+                        ClockTamperDialOverlay(
+                            fixtureName: clockFix.name,
+                            onCommit: {
+                                session.send(.tamperClock(fixtureId: clockFix.id))
+                                activeClockFixture = nil
+                            },
+                            onCancel: { activeClockFixture = nil }
+                        )
+                    } else if let powerFix = activePowerFixture {
+                        PowerLeverOverlay(
+                            fixtureName: powerFix.name,
+                            isBlackout: snapshot.isBlackout,
+                            onPull: {
+                                session.send(.togglePower(fixtureId: powerFix.id))
+                                activePowerFixture = nil
+                            },
+                            onCancel: { activePowerFixture = nil }
                         )
                     }
 
@@ -967,8 +1129,36 @@ struct GameContainerView: View {
     private var compactIncomingAlerts: some View {
         let pendingIncoming = snapshot.blackmailOffers.filter { $0.toPlayerId == session.localPlayerId && $0.status == "pending" }
         let pendingPacts = snapshot.secretPacts.filter { $0.targetId == session.localPlayerId && $0.status == "pending" }
+        let pendingContracts = snapshot.contracts.filter { $0.counterpartyId == session.localPlayerId && $0.status == .proposed }
 
         VStack(alignment: .trailing, spacing: 6) {
+            ForEach(pendingContracts) { contract in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("📜 \(contract.proposerName) 抵押契约（\(contract.collateralSummary)）")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Text(contract.condition.summary)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.yellow)
+                    HStack(spacing: 6) {
+                        Button("签署生效") {
+                            session.send(.respondContract(contractId: contract.id, accept: true))
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        Button("拒") {
+                            session.send(.respondContract(contractId: contract.id, accept: false))
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(8)
+                .background(Color(red: 0.05, green: 0.12, blue: 0.20).opacity(0.92))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.8), lineWidth: 1.5))
+                .cornerRadius(8)
+            }
             ForEach(pendingIncoming) { offer in
                 VStack(alignment: .leading, spacing: 4) {
                     Text("🚨 \(offer.fromPlayerName) 敲诈：\(offer.cardSummary)")
@@ -1025,7 +1215,7 @@ struct GameContainerView: View {
                 .cornerRadius(8)
             }
 
-            if pendingIncoming.isEmpty && pendingPacts.isEmpty, let latest = snapshot.feedMessages.last {
+            if pendingIncoming.isEmpty && pendingPacts.isEmpty && pendingContracts.isEmpty, let latest = snapshot.feedMessages.last {
                 Text(latest)
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundColor(.white.opacity(0.75))
@@ -1036,6 +1226,169 @@ struct GameContainerView: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    @ViewBuilder
+    private var observedFactsCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("👁 主观见闻（受距离/遮挡/压力/熵值失真）")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.indigo)
+                Spacer()
+                Button("×") { showObservedFacts = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if snapshot.observedFacts.isEmpty {
+                Text("暂未察觉到异常动静。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                ForEach(snapshot.observedFacts.reversed()) { obs in
+                    HStack(spacing: 4) {
+                        Text(obs.isBlurred ? "🌫" : "👁")
+                            .font(.system(size: 10))
+                        Text("[\(formatClock(obs.approxClockSec))] \(obs.subjectLabel)在\(obs.roomLabel)\(obs.verbLabel)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(obs.isBlurred ? .gray : .white)
+                            .lineLimit(2)
+                        Spacer()
+                        Text("\(Int((obs.confidence * 100).rounded()))%")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(obs.confidence >= 0.7 ? .mint : (obs.confidence >= 0.45 ? .yellow : .pink))
+                    }
+                }
+            }
+        }
+        .frame(width: 286)
+        .padding(8)
+        .background(Color(red: 0.06, green: 0.07, blue: 0.14).opacity(0.93))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.75), lineWidth: 1.2))
+        .cornerRadius(8)
+    }
+
+    @ViewBuilder
+    private var entityTracePanelCard: some View {
+        let sortedKeys = snapshot.traceSummaryByKey.keys.sorted()
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("🔎 实体残留痕迹")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.pink)
+                Spacer()
+                Button("×") { showTracePanel = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            ForEach(sortedKeys.prefix(6), id: \.self) { key in
+                let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+                let cat = parts.first ?? "entity"
+                let eid = parts.count > 1 ? parts[1] : key
+                let label = traceDisplayLabel(category: cat, entityId: eid)
+                let badges = (snapshot.traceSummaryByKey[key] ?? []).joined(separator: "·")
+                HStack(spacing: 4) {
+                    Text("\(label)：\(badges)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("查验") {
+                        session.send(.inspectEntityTraces(category: cat, entityId: eid))
+                    }
+                    .font(.system(size: 8.5, weight: .bold))
+                    .buttonStyle(.bordered)
+                    Button("擦净") {
+                        session.send(.scrubEntityTraces(category: cat, entityId: eid))
+                    }
+                    .font(.system(size: 8.5, weight: .bold))
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .frame(width: 286)
+        .padding(8)
+        .background(Color(red: 0.14, green: 0.05, blue: 0.08).opacity(0.93))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.pink.opacity(0.75), lineWidth: 1.2))
+        .cornerRadius(8)
+    }
+
+    private func traceDisplayLabel(category: String, entityId: String) -> String {
+        switch category {
+        case "player": return snapshot.players.first(where: { $0.id == entityId })?.displayName ?? entityId
+        case "item": return snapshot.items.first(where: { $0.id == entityId })?.name ?? entityId
+        case "door": return "门(\(entityId))"
+        case "container": return scenario.map.containers.first(where: { $0.id == entityId })?.name ?? entityId
+        case "fixture": return scenario.map.fixtures.first(where: { $0.id == entityId })?.name ?? entityId
+        default: return entityId
+        }
+    }
+
+    @ViewBuilder
+    private func contractComposerCard(me: PlayerView) -> some View {
+        let others = snapshot.players.filter { $0.id != me.id && $0.status == .alive }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("📜 发起抵押契约")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(.cyan)
+                Spacer()
+                Button("×") { showContractComposer = false }
+                    .font(.caption.bold())
+                    .buttonStyle(.plain)
+                    .foregroundColor(.gray)
+            }
+            if others.isEmpty {
+                Text("暂无可签约对象。")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.gray)
+            } else {
+                HStack(spacing: 4) {
+                    Text("对象:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractCounterpartyId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("抵押:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractStakeItemId) {
+                        Text("1★ 信用").tag("")
+                        ForEach(myItems) { it in Text(it.name).tag(it.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("承诺:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractConditionKind) {
+                        Text("投票给目标").tag("voteFor")
+                        Text("不指控目标").tag("doNotAccuse")
+                        Text("不反对目标").tag("doNotObject")
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                HStack(spacing: 4) {
+                    Text("目标:").font(.system(size: 9.5)).foregroundColor(.gray)
+                    Picker("", selection: $contractTargetId) {
+                        ForEach(others) { o in Text(o.displayName).tag(o.id) }
+                    }.labelsHidden().frame(maxWidth: 130)
+                }
+                Button("发出契约") {
+                    let partner = contractCounterpartyId.isEmpty ? (others.first?.id ?? "") : contractCounterpartyId
+                    let target = contractTargetId.isEmpty ? partner : contractTargetId
+                    let stake: String? = contractStakeItemId.isEmpty ? nil : contractStakeItemId
+                    session.send(.proposeContract(counterpartyId: partner, stakeItemId: stake, conditionKind: contractConditionKind, targetPlayerId: target))
+                    showContractComposer = false
+                }
+                .font(.caption2.bold())
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+            }
+        }
+        .frame(width: 248)
+        .padding(8)
+        .background(Color(red: 0.04, green: 0.11, blue: 0.17).opacity(0.95))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.85), lineWidth: 1.3))
+        .cornerRadius(8)
     }
 
     @ViewBuilder
@@ -1180,16 +1533,17 @@ struct GameContainerView: View {
                 }
             } else {
                 keyCap("↑↓←→", "移动")
-                keyCap("F", "交互·做任务")
+                keyCap("🖱点击", "拾取/开门/拨表拉闸")
+                keyCap("🖱拖拽", "擦血/偷塞/拖进火堆")
                 Button {
                     sceneHolder.scene?.isViewfinderActive.toggle()
                 } label: {
                     keyCap("C", isViewfinderOn ? "退出取景" : "取景抓拍")
                 }
                 .buttonStyle(.plain)
+                keyCap("T", "掷石引开")
                 keyCap("Space", "躲藏")
-                keyCap("Q", "擦血·拖拽拖地")
-                keyCap("G", "偷塞·拖拽道具")
+                keyCap("F", "任务/高亮提示")
                 keyCap("M", voice.isMicMuted ? "开麦" : "闭麦")
                 keyCap("R", "开庭")
                 if me?.isKillerRevealed == true || myItems.contains(where: { $0.tags.contains("sharp") || $0.tags.contains("murderWeapon") || $0.kind == "weapon" }) {
@@ -1251,36 +1605,8 @@ struct GameContainerView: View {
             session.send(.startOrResumeTask)
             return
         }
-        // 2. Otherwise smart context interaction with nearby entity (no mouse click!)
-        if let item = snapshot.items.first(where: {
-            if case .floor(_, let ix, let iy) = $0.location { return hypot(ix - me.x, iy - me.y) <= 84 }
-            return false
-        }) {
-            session.send(.pickupItem(itemId: item.id))
-        } else if let d = snapshot.decals.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
-            session.send(.wipeDecal(decalId: d.id))
-        } else if let c = scenario.map.containers.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }),
-                  let cItem = snapshot.items.first(where: { $0.location == .container(containerId: c.id) }) {
-            session.send(.takeItemFromContainer(itemId: cItem.id, containerId: c.id))
-        } else if let f = scenario.map.fixtures.first(where: { hypot($0.x - me.x, $0.y - me.y) <= 84 }) {
-            if f.hasCapability(.clockTamper) {
-                session.send(.tamperClock(fixtureId: f.id))
-            } else if f.hasCapability(.powerSwitch) {
-                session.send(.togglePower(fixtureId: f.id))
-            } else if f.hasCapability(.disguiseStation) {
-                session.send(.swapShoes(fixtureId: f.id))
-            } else if f.hasCapability(.meetingBell) {
-                session.send(.ringBell)
-            } else if f.hasCapability(.destroyStation) {
-                if let burnable = myItems.first(where: { $0.tags.contains("flammable") }) ?? myItems.first {
-                    session.send(.burnItem(itemId: burnable.id, fixtureId: f.id))
-                }
-            } else if f.hasCapability(.dropOff) {
-                if let item = myItems.first {
-                    session.send(.deliverItem(itemId: item.id, fixtureId: f.id))
-                }
-            }
-        }
+        // 2. No more autopilot F-key pickup/wipe/burn! Spotlight the nearest object so players interact physically with the mouse.
+        sceneHolder.scene?.pulseNearestInteractable()
     }
 
     private func performHideToggle() {
@@ -1505,6 +1831,18 @@ struct ReplaySummaryView: View {
                             .frame(maxHeight: 115)
                         }
 
+                        if !replay.causalSummary.isEmpty {
+                            Divider()
+                            Text("🧭 系统因果复盘").font(.caption.bold()).foregroundColor(.mint)
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(replay.causalSummary, id: \.self) { note in
+                                    Text(note)
+                                        .font(.caption2.bold())
+                                        .foregroundColor(.white.opacity(0.92))
+                                }
+                            }
+                        }
+
                         if !replay.policeCharges.isEmpty {
                             Divider()
                             Text("🚔 天亮警方双线清算单").font(.caption.bold()).foregroundColor(.red)
@@ -1605,5 +1943,144 @@ struct ReplaySummaryView: View {
         } else {
             Text("正在生成快闪回放…")
         }
+    }
+}
+
+// MARK: - Tactile Fixture Mini-Games (Direct Drag, Zero Key Autopilot!)
+
+private struct ClockTamperDialOverlay: View {
+    let fixtureName: String
+    let onCommit: () -> Void
+    let onCancel: () -> Void
+
+    @State private var handAngleDeg: Double = 0
+    @State private var totalTurnDeg: Double = 0
+    @State private var prevAngleDeg: Double? = nil
+
+    private var progress: Double { min(1.0, totalTurnDeg / 180.0) }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("🕰 按住拨动指针拨乱时间（\(fixtureName)）")
+                .font(.system(.callout, design: .monospaced).bold())
+                .foregroundColor(.yellow)
+            ZStack {
+                Circle()
+                    .fill(Color(red: 0.14, green: 0.11, blue: 0.08))
+                    .frame(width: 152, height: 152)
+                    .overlay(Circle().stroke(Color.yellow.opacity(0.85), lineWidth: 4))
+                Circle()
+                    .trim(from: 0, to: progress)
+                    .stroke(Color.orange, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 164, height: 164)
+                ForEach(0..<12, id: \.self) { i in
+                    Rectangle()
+                        .fill(Color.yellow.opacity(0.6))
+                        .frame(width: 2, height: i % 3 == 0 ? 10 : 5)
+                        .offset(y: -64)
+                        .rotationEffect(.degrees(Double(i) * 30))
+                }
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.yellow)
+                    .frame(width: 5, height: 52)
+                    .offset(y: -24)
+                    .rotationEffect(.degrees(handAngleDeg))
+                Circle().fill(Color.orange).frame(width: 14, height: 14)
+            }
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { val in
+                        let cx: Double = 76
+                        let cy: Double = 76
+                        let ang = atan2(val.location.y - cy, val.location.x - cx) * 180.0 / .pi + 90.0
+                        if let prev = prevAngleDeg {
+                            var diff = abs(ang - prev)
+                            if diff > 180 { diff = 360 - diff }
+                            totalTurnDeg += diff
+                        }
+                        prevAngleDeg = ang
+                        handAngleDeg = ang
+                    }
+                    .onEnded { _ in
+                        prevAngleDeg = nil
+                        if totalTurnDeg >= 180 {
+                            SoundManager.shared.play(.click, volume: 0.9)
+                            onCommit()
+                        }
+                    }
+            )
+            Text(progress >= 1 ? "松手完成篡改！" : "绕表盘转动 \(Int(progress * 100))%")
+                .font(.caption2.bold())
+                .foregroundColor(progress >= 1 ? .green : .white.opacity(0.8))
+            Button("取消", action: onCancel)
+                .font(.caption2)
+                .buttonStyle(.bordered)
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.90))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.yellow, lineWidth: 2))
+        .cornerRadius(12)
+        .shadow(radius: 18)
+    }
+}
+
+private struct PowerLeverOverlay: View {
+    let fixtureName: String
+    let isBlackout: Bool
+    let onPull: () -> Void
+    let onCancel: () -> Void
+
+    @State private var leverY: CGFloat = 0
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text(isBlackout ? "⚡️ 把电闸往上推恢复供电" : "⚡️ 把电闸往下猛拉切断照明")
+                .font(.system(.callout, design: .monospaced).bold())
+                .foregroundColor(.yellow)
+            Text(fixtureName)
+                .font(.caption2)
+                .foregroundColor(.gray)
+            ZStack {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(red: 0.14, green: 0.16, blue: 0.20))
+                    .frame(width: 96, height: 150)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray, lineWidth: 2))
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.black.opacity(0.75))
+                    .frame(width: 14, height: 112)
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isBlackout ? Color.green : Color.red)
+                    .frame(width: 64, height: 24)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.85), lineWidth: 1.5))
+                    .offset(y: (isBlackout ? 38 : -38) + leverY)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { val in
+                                if isBlackout {
+                                    leverY = max(-76, min(0, val.translation.height))
+                                } else {
+                                    leverY = max(0, min(76, val.translation.height))
+                                }
+                            }
+                            .onEnded { _ in
+                                if abs(leverY) >= 56 {
+                                    SoundManager.shared.play(.doorRattle, volume: 0.92)
+                                    onPull()
+                                } else {
+                                    withAnimation(.spring()) { leverY = 0 }
+                                }
+                            }
+                    )
+            }
+            Button("取消", action: onCancel)
+                .font(.caption2)
+                .buttonStyle(.bordered)
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.90))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange, lineWidth: 2))
+        .cornerRadius(12)
+        .shadow(radius: 18)
     }
 }

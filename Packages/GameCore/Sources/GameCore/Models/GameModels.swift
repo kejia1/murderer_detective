@@ -335,6 +335,9 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
     public var lastKillTime: Double
     public var lastDistractionTime: Double
     public var credibility: Int
+    public var urgency: ActionUrgency
+    public var stress: Double
+    public var focus: Double
     public var stats: PlayerStats
     public var score: Int
 
@@ -384,6 +387,9 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
         self.lastKillTime = -999
         self.lastDistractionTime = -999
         self.credibility = FactEngine.maxCredibility
+        self.urgency = .normal
+        self.stress = 0.0
+        self.focus = ScarcityEngine.startingFocus
         self.stats = PlayerStats()
         self.score = 0
     }
@@ -868,6 +874,12 @@ public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
     public let ghostBet: GhostBet?
     public let ghostPrankPoints: Int
     public let credibility: Int
+    public let urgency: ActionUrgency
+    public let stress: Double
+    public let traceKinds: [String]
+    public let focus: Double
+    public let crowdHeat: Double
+    public let lineageColorHex: String?
 }
 
 public struct ObjectiveRevealEntry: Codable, Sendable, Identifiable, Equatable {
@@ -968,6 +980,7 @@ public struct ReplayLog: Codable, Sendable, Equatable {
     public let highlights: [ReplayHighlight]
     public let betrayalCount: Int
     public let truthChain: [TruthChainStep]
+    public let causalSummary: [String]
 
     public init(
         matchId: String,
@@ -984,7 +997,8 @@ public struct ReplayLog: Codable, Sendable, Equatable {
         frames: [ReplayFrame],
         highlights: [ReplayHighlight],
         betrayalCount: Int,
-        truthChain: [TruthChainStep] = []
+        truthChain: [TruthChainStep] = [],
+        causalSummary: [String] = []
     ) {
         self.matchId = matchId
         self.scenarioId = scenarioId
@@ -1001,6 +1015,7 @@ public struct ReplayLog: Codable, Sendable, Equatable {
         self.highlights = highlights
         self.betrayalCount = betrayalCount
         self.truthChain = truthChain
+        self.causalSummary = causalSummary
     }
 }
 
@@ -1065,6 +1080,14 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let distractionCooldownRemaining: Double
     public let ghostFactOffer: GhostFactOffer?
     public let ghostRumors: [GhostRumorNote]
+    public let entropyValue: Double
+    public let entropyPhase: EntropyPhase
+    public let observedFacts: [ObservedFact]
+    public let contracts: [UniversalContract]
+    public let traceSummaryByKey: [String: [String]]
+    public let diffusedSignals: [DiffusedSignal]
+    public let anchoredTargetId: String?
+    public let matchedLineageKeys: [String]
     public let replay: ReplayLog?
     public let feedMessages: [String]
 }
@@ -1131,5 +1154,12 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case tossDistraction(worldX: Double, worldY: Double)
     case ghostSendFactPlane(factId: String, useTruth: Bool, chosenRoomName: String, angle: Double, power: Double)
     case shareGhostRumor(rumorId: String)
+    case setActionUrgency(urgency: ActionUrgency)
+    case proposeContract(counterpartyId: String, stakeItemId: String?, conditionKind: String, targetPlayerId: String)
+    case respondContract(contractId: String, accept: Bool)
+    case inspectEntityTraces(category: String, entityId: String)
+    case scrubEntityTraces(category: String, entityId: String)
+    case compareLineage(catA: String, idA: String, catB: String, idB: String)
+    case relaySignal(signalId: String, intent: DiffusionIntent, overrideRoomId: String?)
     case returnToLobby
 }
