@@ -169,6 +169,8 @@ public enum NightModifier: String, Codable, Sendable, CaseIterable, Equatable, I
     case allKnives
     case doubleTrouble
     case speedRush
+    case stormEcho
+    case fakeBloodParty
 
     public var id: String { rawValue }
 
@@ -179,6 +181,8 @@ public enum NightModifier: String, Codable, Sendable, CaseIterable, Equatable, I
         case .allKnives: return "全员带刀"
         case .doubleTrouble: return "双倍脏证"
         case .speedRush: return "黎明急行"
+        case .stormEcho: return "暴雨湿痕"
+        case .fakeBloodParty: return "戏精狂欢"
         }
     }
 
@@ -189,6 +193,8 @@ public enum NightModifier: String, Codable, Sendable, CaseIterable, Equatable, I
         case .allKnives: return "开局每人袖口多藏一把防身短刀，人人都能灭口！"
         case .doubleTrouble: return "背刺盟友抢分暴涨至50分，案情更加混乱！"
         case .speedRush: return "全员移速+20%、任务读条提速30%，节奏拉满！"
+        case .stormEcho: return "暴雨放大声波回响、湿痕留存翻倍，潜行更刺激！"
+        case .fakeBloodParty: return "场上多刷出假血包，全员演技大赏升温！"
         }
     }
 
@@ -199,7 +205,32 @@ public enum NightModifier: String, Codable, Sendable, CaseIterable, Equatable, I
         case .allKnives: return "🗡"
         case .doubleTrouble: return "🎭"
         case .speedRush: return "💨"
+        case .stormEcho: return "⛈"
+        case .fakeBloodParty: return "🧪"
         }
+    }
+
+    /// Universal sensory reach multiplier (applies to any map).
+    public var soundRadiusMultiplier: Double {
+        switch self {
+        case .stormEcho: return 1.28
+        case .longBlackout: return 1.12
+        default: return 1.0
+        }
+    }
+
+    /// Universal decal opacity decay multiplier (lower = stains stay wet longer).
+    public var decalDecayMultiplier: Double {
+        switch self {
+        case .stormEcho: return 0.55
+        case .speedRush: return 1.25
+        default: return 1.0
+        }
+    }
+
+    /// Extra fake-blood packs spawned on arbitrary map floors for chaos.
+    public var extraFakeBloodPacks: Int {
+        self == .fakeBloodParty ? 2 : 0
     }
 }
 
@@ -261,6 +292,9 @@ public struct PlayerStats: Codable, Sendable, Equatable {
     public var forgeryCaughtCount: Int = 0
     public var ghostPrankPoints: Int = 0
     public var ghostBetWon: Bool = false
+    public var linksCreatedCount: Int = 0
+    public var redemptionsCount: Int = 0
+    public var distractionsTossed: Int = 0
 
     public init() {}
 }
@@ -299,6 +333,8 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
     public var fakeFootprintCharge: Int
     public var ghostBet: GhostBet?
     public var lastKillTime: Double
+    public var lastDistractionTime: Double
+    public var credibility: Int
     public var stats: PlayerStats
     public var score: Int
 
@@ -346,6 +382,8 @@ public struct PlayerState: Codable, Sendable, Identifiable, Equatable {
         self.fakeFootprintCharge = 0
         self.ghostBet = nil
         self.lastKillTime = -999
+        self.lastDistractionTime = -999
+        self.credibility = FactEngine.maxCredibility
         self.stats = PlayerStats()
         self.score = 0
     }
@@ -388,8 +426,77 @@ public struct PaperPlaneEntity: Codable, Sendable, Identifiable, Equatable {
     public let vx: Double
     public let vy: Double
     public let message: String
+    public let isTampered: Bool
+    public let roomHint: String?
     public let createdAt: Double
     public let expiresAt: Double
+
+    public init(
+        id: String,
+        senderId: String,
+        senderName: String,
+        x: Double,
+        y: Double,
+        vx: Double,
+        vy: Double,
+        message: String,
+        isTampered: Bool = false,
+        roomHint: String? = nil,
+        createdAt: Double,
+        expiresAt: Double
+    ) {
+        self.id = id
+        self.senderId = senderId
+        self.senderName = senderName
+        self.x = x
+        self.y = y
+        self.vx = vx
+        self.vy = vy
+        self.message = message
+        self.isTampered = isTampered
+        self.roomHint = roomHint
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct GhostFactOffer: Codable, Sendable, Identifiable, Equatable {
+    public let factId: String
+    public let subjectName: String
+    public let verbLabel: String
+    public let trueRoomName: String
+    public let fakeRoomOptions: [String]
+    public var id: String { factId }
+}
+
+public struct GhostRumorNote: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let recipientId: String
+    public let senderLabel: String
+    public let text: String
+    public let isTampered: Bool
+    public let roomHint: String?
+    public let receivedAt: Double
+}
+
+public struct RoundtableEvidenceLink: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let presentedIdA: String
+    public let presentedIdB: String
+    public let kind: ConflictKind
+    public let title: String
+    public let detail: String
+    public let isContradiction: Bool
+    public let creatorId: String
+}
+
+public struct TruthChainStep: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let t: Double
+    public let timeText: String
+    public let emoji: String
+    public let summary: String
+    public let isContradiction: Bool
 }
 
 public struct DoorTugState: Codable, Sendable, Equatable {
@@ -681,6 +788,15 @@ public struct RoundtableState: Codable, Sendable, Equatable {
     public var detectiveSearchUsed: Bool
     public var impeachVotes: Set<String>
     public var searchBannerText: String?
+    public var detectedConflicts: [FactConflict]
+    public var evidenceLinks: [RoundtableEvidenceLink]
+    public var linkedPairIds: Set<String>
+    public var lastLinkBanner: String?
+    public var lastLinkSeq: Int
+    public var forceInspectUsed: Bool
+    public var redemptionBanner: String?
+    public var redemptionSeq: Int
+    public var sharedRumors: [GhostRumorNote]
     public var phaseEndsAt: Double
 
     public init(callerId: String, isFinalVote: Bool, phaseEndsAt: Double) {
@@ -699,6 +815,15 @@ public struct RoundtableState: Codable, Sendable, Equatable {
         self.detectiveSearchUsed = false
         self.impeachVotes = []
         self.searchBannerText = nil
+        self.detectedConflicts = []
+        self.evidenceLinks = []
+        self.linkedPairIds = []
+        self.lastLinkBanner = nil
+        self.lastLinkSeq = 0
+        self.forceInspectUsed = false
+        self.redemptionBanner = nil
+        self.redemptionSeq = 0
+        self.sharedRumors = []
         self.phaseEndsAt = phaseEndsAt
     }
 }
@@ -742,6 +867,7 @@ public struct PlayerView: Codable, Sendable, Identifiable, Equatable {
     public let isSpooked: Bool
     public let ghostBet: GhostBet?
     public let ghostPrankPoints: Int
+    public let credibility: Int
 }
 
 public struct ObjectiveRevealEntry: Codable, Sendable, Identifiable, Equatable {
@@ -841,6 +967,41 @@ public struct ReplayLog: Codable, Sendable, Equatable {
     public let frames: [ReplayFrame]
     public let highlights: [ReplayHighlight]
     public let betrayalCount: Int
+    public let truthChain: [TruthChainStep]
+
+    public init(
+        matchId: String,
+        scenarioId: String,
+        scenarioTitle: String,
+        durationSec: Double,
+        paceMode: MatchPaceMode,
+        nightModifier: NightModifier,
+        ending: EndingDef,
+        killerPlayerIds: [String],
+        titles: [TitleAward],
+        revealedObjectives: [ObjectiveRevealEntry],
+        policeCharges: [PoliceChargeRecord],
+        frames: [ReplayFrame],
+        highlights: [ReplayHighlight],
+        betrayalCount: Int,
+        truthChain: [TruthChainStep] = []
+    ) {
+        self.matchId = matchId
+        self.scenarioId = scenarioId
+        self.scenarioTitle = scenarioTitle
+        self.durationSec = durationSec
+        self.paceMode = paceMode
+        self.nightModifier = nightModifier
+        self.ending = ending
+        self.killerPlayerIds = killerPlayerIds
+        self.titles = titles
+        self.revealedObjectives = revealedObjectives
+        self.policeCharges = policeCharges
+        self.frames = frames
+        self.highlights = highlights
+        self.betrayalCount = betrayalCount
+        self.truthChain = truthChain
+    }
 }
 
 public struct ObjectiveGuidance: Codable, Sendable, Equatable {
@@ -899,6 +1060,11 @@ public struct GameSnapshot: Codable, Sendable, Equatable {
     public let paperPlanes: [PaperPlaneEntity]
     public let doorTugs: [DoorTugState]
     public let soundRipples: [SoundRipple]
+    public let factCount: Int
+    public let isEavesdropping: Bool
+    public let distractionCooldownRemaining: Double
+    public let ghostFactOffer: GhostFactOffer?
+    public let ghostRumors: [GhostRumorNote]
     public let replay: ReplayLog?
     public let feedMessages: [String]
 }
@@ -960,5 +1126,10 @@ public enum GameCommand: Codable, Sendable, Equatable {
     case scrubDecal(decalId: Int, amount: Double)
     case advanceTaskProgress(delta: Double, sloppy: Bool)
     case snapPhotoAimed(worldX: Double, worldY: Double)
+    case linkEvidencePair(presentedIdA: String, presentedIdB: String)
+    case forceInspectEvidence(presentedId: String)
+    case tossDistraction(worldX: Double, worldY: Double)
+    case ghostSendFactPlane(factId: String, useTruth: Bool, chosenRoomName: String, angle: Double, power: Double)
+    case shareGhostRumor(rumorId: String)
     case returnToLobby
 }

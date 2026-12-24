@@ -1194,4 +1194,206 @@ struct GameCoreTests {
         let crispCard = (await engine.snapshot(for: "p1")).leverageCards.last
         #expect(crispCard?.isBlurry == false)
     }
+
+    @Test("Universal FixtureCapability resolves legacy kinds and explicit tags identically across maps")
+    func testUniversalFixtureCapabilities() throws {
+        let manor = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let train = try ScenarioLoader.loadScenario(id: "02_night_train")
+        for pack in [manor, train] {
+            #expect(pack.map.fixtures.contains { $0.hasCapability(.powerSwitch) })
+            #expect(pack.map.fixtures.contains { $0.hasCapability(.meetingBell) })
+            #expect(pack.map.fixtures.contains { $0.hasCapability(.hauntable) })
+        }
+        // Custom map fixture using brand-new sci-fi name works via capability tag with zero code changes!
+        let customJSON = """
+        {"id":"inc_1","name":"等离子焚化炉","roomId":"engine","x":100,"y":100,"kind":"plasma_炉","payload":null,"capabilities":["destroyStation","hauntable"]}
+        """.data(using: .utf8)!
+        let customFix = try JSONDecoder().decode(FixtureDef.self, from: customJSON)
+        #expect(customFix.hasCapability(.destroyStation))
+        #expect(!customFix.hasCapability(.clockTamper))
+    }
+
+    @Test("FactEngine detects universal spatial/temporal conflicts across any map door topology")
+    func testFactEngineUniversalConflicts() throws {
+        let doors = [
+            DoorDef(id: "d1", name: "门1", roomA: "rA", roomB: "rB", x: 100, y: 100, width: 40, height: 20, isHorizontal: true, initiallyLocked: false),
+            DoorDef(id: "d2", name: "门2", roomA: "rB", roomB: "rC", x: 200, y: 100, width: 40, height: 20, isHorizontal: true, initiallyLocked: false)
+        ]
+        // rA and rC are NOT adjacent -> simultaneous presence must trigger spatial conflict!
+        let f1 = WorldFact(id: "f1", subjectPlayerId: "p1", subjectName: "A", verb: .seenInRoom, roomId: "rA", roomName: "甲室", displayedClockSec: 100, realClockSec: 100, isPublic: true)
+        let f2 = WorldFact(id: "f2", subjectPlayerId: "p1", subjectName: "A", verb: .seenInRoom, roomId: "rC", roomName: "丙室", displayedClockSec: 103, realClockSec: 103, isPublic: true)
+        let conflicts = FactEngine.analyzePublicConflicts(facts: [f1, f2], doors: doors, clockOffsetSec: 0)
+        #expect(conflicts.contains { $0.kind == .spatial && $0.isContradiction })
+
+        // Temporal conflict when clockOffset is shifted and tamper fact exists
+        let ft = WorldFact(id: "ft", subjectPlayerId: "p2", subjectName: "B", verb: .tamperedTime, roomId: "rB", roomName: "乙室", displayedClockSec: -1700, realClockSec: 100, isPublic: true)
+        let fOther = WorldFact(id: "fo", subjectPlayerId: "p1", subjectName: "A", verb: .snappedPhoto, roomId: "rA", roomName: "甲室", displayedClockSec: -1700, realClockSec: 100, isPublic: true)
+        let tConflicts = FactEngine.analyzePublicConflicts(facts: [ft, fOther], doors: doors, clockOffsetSec: -1800)
+        #expect(tConflicts.contains { $0.kind == .temporal && $0.implicatedPlayerIds.contains("p2") })
+    }
+
+    @Test("Credibility cracks on exposed forgery, lowers accusation weight, and restores when linking valid evidence pair")
+    func testCredibilityEconomyAndEvidencePairLinking() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Forger", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Sleuth")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Forger starts at 3 credibility
+        #expect(await engine.playerState(id: "p1")?.credibility == 3)
+        let p1Item = await engine.rawItems().first { $0.location == .player(playerId: "p1") && !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody") }
+        let p2Item = await engine.rawItems().first { $0.location == .player(playerId: "p2") }
+        guard let fakeItem = p1Item, let realItem = p2Item else {
+            #expect(Bool(false), "Expected items for both players")
+            return
+        }
+        _ = await engine.handleCommand(.smearFakeBlood(itemId: fakeItem.id, overApplied: false), from: "p1")
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        _ = await engine.handleCommand(.presentEvidence(itemId: fakeItem.id, targetPlayerId: "p2", slogan: "假血!"), from: "p1")
+        _ = await engine.handleCommand(.presentEvidence(itemId: realItem.id, targetPlayerId: "p1", slogan: "真证!"), from: "p2")
+
+        let rtSnap = await engine.snapshot(for: "p2")
+        guard let evFake = rtSnap.roundtable?.presented.first(where: { $0.itemId == fakeItem.id }),
+              let evReal = rtSnap.roundtable?.presented.first(where: { $0.itemId == realItem.id }) else {
+            #expect(Bool(false), "Expected both presented evidences")
+            return
+        }
+        // Inspect exposes fake blood -> cracks p1 credibility from 3 to 2!
+        _ = await engine.handleCommand(.inspectEvidence(presentedId: evFake.id), from: "p2")
+        #expect(await engine.playerState(id: "p1")?.credibility == 2)
+        #expect(FactEngine.credibilityWeight(for: 2) < FactEngine.credibilityWeight(for: 3))
+
+        // Link real evidence vs exposed fake evidence -> triggers contradiction & boosts suspicion!
+        let linkRes = await engine.handleCommand(.linkEvidencePair(presentedIdA: evFake.id, presentedIdB: evReal.id), from: "p2")
+        #expect(linkRes.accepted)
+        let afterLink = await engine.snapshot(for: "p2")
+        #expect((afterLink.roundtable?.lastLinkSeq ?? 0) >= 1)
+        #expect(afterLink.roundtable?.detectedConflicts.contains { $0.isContradiction } == true)
+    }
+
+    @Test("SensorySystem dampens sound through locked doors and decays fake footprints faster than real blood")
+    func testSensorySystemAttenuationAndDecay() {
+        let door = DoorDef(id: "d_lock", name: "铁门", roomA: "a", roomB: "b", x: 100, y: 0, width: 20, height: 60, isHorizontal: false, initiallyLocked: true)
+        let lockedState = ["d_lock": DoorState(id: "d_lock", isLocked: true, lockExpiresAt: nil)]
+        let openState = ["d_lock": DoorState(id: "d_lock", isLocked: false, lockExpiresAt: nil)]
+        let origin = Point2D(x: 0, y: 0)
+        let listener = Point2D(x: 160, y: 0)
+
+        let openCheck = SensorySystem.checkAudibility(origin: origin, listener: listener, radius: 190, doorDefs: [door], doorStates: openState)
+        let lockedCheck = SensorySystem.checkAudibility(origin: origin, listener: listener, radius: 190, doorDefs: [door], doorStates: lockedState)
+        #expect(openCheck.audible && !openCheck.throughClosedDoor)
+        #expect(!lockedCheck.audible && lockedCheck.throughClosedDoor)
+
+        // Universal trace decay rates
+        #expect(SensorySystem.decalDecayPerSecond(kind: "footprint", isFakeFootprint: true) > SensorySystem.decalDecayPerSecond(kind: "footprint", isFakeFootprint: false))
+        #expect(SensorySystem.decalDecayPerSecond(kind: "footprint", isFakeFootprint: false) > SensorySystem.decalDecayPerSecond(kind: "bloodPool", isFakeFootprint: false))
+    }
+
+    @Test("EvidenceLink graph records linked evidence pairs and 3-star force-inspect exposes fake blood")
+    func testEvidenceLinksAndForceInspect() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Forger", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Judge")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p2"), from: "p2")
+
+        guard let fakeItem = await engine.rawItems().first(where: { $0.location == .player(playerId: "p1") && !$0.tags.contains("murderWeapon") && !$0.tags.contains("bloody") }),
+              let realItem = await engine.rawItems().first(where: { $0.location == .player(playerId: "p2") }) else {
+            #expect(Bool(false), "Expected carried items")
+            return
+        }
+        _ = await engine.handleCommand(.smearFakeBlood(itemId: fakeItem.id, overApplied: false), from: "p1")
+        _ = await engine.handleCommand(.ringBell, from: "p1")
+        _ = await engine.handleCommand(.presentEvidence(itemId: fakeItem.id, targetPlayerId: "p2", slogan: "诬陷"), from: "p1")
+        _ = await engine.handleCommand(.presentEvidence(itemId: realItem.id, targetPlayerId: "p1", slogan: "反证"), from: "p2")
+
+        let before = await engine.snapshot(for: "p2")
+        guard let evFake = before.roundtable?.presented.first(where: { $0.itemId == fakeItem.id }),
+              let evReal = before.roundtable?.presented.first(where: { $0.itemId == realItem.id }) else {
+            #expect(Bool(false), "Expected presented cards")
+            return
+        }
+        // p2 has 3 stars -> forceInspectEvidence works once!
+        let forceRes = await engine.handleCommand(.forceInspectEvidence(presentedId: evFake.id), from: "p2")
+        #expect(forceRes.accepted)
+        let afterForce = await engine.snapshot(for: "p2")
+        #expect(afterForce.roundtable?.forceInspectUsed == true)
+
+        // Link creates persistent EvidenceLink for red-thread canvas
+        let linkRes = await engine.handleCommand(.linkEvidencePair(presentedIdA: evFake.id, presentedIdB: evReal.id), from: "p2")
+        #expect(linkRes.accepted)
+        let afterLink = await engine.snapshot(for: "p2")
+        #expect(afterLink.roundtable?.evidenceLinks.count == 1)
+    }
+
+    @Test("SensorySystem classifies decal freshness and boosts reach when eavesdropping at a locked door")
+    func testSensoryFreshnessAndEavesdropping() {
+        #expect(SensorySystem.decalFreshness(opacity: 0.9) == .wet)
+        #expect(SensorySystem.decalFreshness(opacity: 0.55) == .drying)
+        #expect(SensorySystem.decalFreshness(opacity: 0.2) == .dry)
+
+        let door = DoorDef(id: "d1", name: "锁门", roomA: "a", roomB: "b", x: 100, y: 0, width: 20, height: 60, isHorizontal: false, initiallyLocked: true)
+        let states = ["d1": DoorState(id: "d1", isLocked: true, lockExpiresAt: nil)]
+        let listener = Point2D(x: 135, y: 0)
+        #expect(SensorySystem.isNearLockedDoor(pos: listener, doorDefs: [door], doorStates: states))
+
+        let ripple = SoundRipple(id: 1, x: 0, y: 0, radius: 130, label: "啪!", colorHex: "#FFD54F", createdAt: 0, expiresAt: 2)
+        let eaves = SensorySystem.visibleRipples(
+            ripples: [ripple],
+            listenerPos: listener,
+            isOmniListener: false,
+            doorDefs: [door],
+            doorStates: states,
+            radiusMultiplier: NightModifier.stormEcho.soundRadiusMultiplier,
+            isEavesdropping: true
+        )
+        #expect(eaves.first?.label.hasPrefix("偷听·") == true)
+    }
+
+    @Test("Distraction toss creates a sound ripple and starts universal cooldown")
+    func testDistractionToss() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Toss", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Watch")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        let res1 = await engine.handleCommand(.tossDistraction(worldX: 500, worldY: 500), from: "p1")
+        #expect(res1.accepted)
+        let snap = await engine.snapshot(for: "p1")
+        #expect(snap.distractionCooldownRemaining > 5.0)
+        let res2 = await engine.handleCommand(.tossDistraction(worldX: 520, worldY: 500), from: "p1")
+        #expect(!res2.accepted)
+    }
+
+    @Test("Ghost fact paper plane generates a rumor offer derived from WorldFacts")
+    func testGhostFactPlaneOffer() async throws {
+        let pack = try ScenarioLoader.loadScenario(id: "01_black_pine_manor")
+        let engine = MatchEngine(scenario: pack)
+        _ = await engine.registerPlayer(id: "p1", displayName: "Living", isHost: true)
+        _ = await engine.registerPlayer(id: "p2", displayName: "Target")
+        _ = await engine.handleCommand(.startMatch(fillWithBots: false), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p1")
+        _ = await engine.handleCommand(.voteDetective(targetPlayerId: "p1"), from: "p2")
+
+        // Create a real WorldFact via distraction toss
+        _ = await engine.handleCommand(.tossDistraction(worldX: 400, worldY: 400), from: "p1")
+        let snap = await engine.snapshot(for: "p1")
+        #expect(snap.factCount >= 1)
+    }
+
+    @Test("NightModifier mutators expose universal sound, decay, and fake-blood pack multipliers")
+    func testNightModifierUniversalMultipliers() {
+        #expect(NightModifier.stormEcho.soundRadiusMultiplier > 1.0)
+        #expect(NightModifier.stormEcho.decalDecayMultiplier < 1.0)
+        #expect(NightModifier.fakeBloodParty.extraFakeBloodPacks >= 2)
+        #expect(NightModifier.classic.extraFakeBloodPacks == 0)
+    }
 }

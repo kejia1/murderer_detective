@@ -160,6 +160,16 @@ public enum InitialItemLocationDef: Codable, Sendable {
     }
 }
 
+public enum ItemCapability: String, Codable, Sendable, CaseIterable, Hashable {
+    case lethal
+    case flammable
+    case bloody
+    case incriminating
+    case fakeBloodSource
+    case buttonClue
+    case stolenCandidate
+}
+
 public struct ItemDef: Codable, Sendable, Identifiable {
     public let id: String
     public let name: String
@@ -169,6 +179,23 @@ public struct ItemDef: Codable, Sendable, Identifiable {
     public let tags: [String]
     public let trueOwnerId: String?
     public let colorHex: String
+    public let capabilities: [ItemCapability]?
+
+    public var effectiveCapabilities: Set<ItemCapability> {
+        var result = Set(capabilities ?? [])
+        if kind == "weapon" || tags.contains("sharp") || tags.contains("murderWeapon") { result.insert(.lethal) }
+        if tags.contains("flammable") { result.insert(.flammable) }
+        if tags.contains("bloody") { result.insert(.bloody) }
+        if tags.contains("incriminating") { result.insert(.incriminating) }
+        if tags.contains("fakeBlood") { result.insert(.fakeBloodSource) }
+        if tags.contains("buttonClue") { result.insert(.buttonClue) }
+        if tags.contains("stolenCandidate") { result.insert(.stolenCandidate) }
+        return result
+    }
+
+    public func hasCapability(_ cap: ItemCapability) -> Bool {
+        effectiveCapabilities.contains(cap)
+    }
 }
 
 public struct InitialDecalDef: Codable, Sendable {
@@ -266,6 +293,18 @@ public struct ContainerDef: Codable, Sendable, Identifiable {
     public let canHidePlayer: Bool
 }
 
+/// Universal, map-agnostic interactive capabilities for any fixture across 100+ scenarios.
+public enum FixtureCapability: String, Codable, Sendable, CaseIterable, Hashable {
+    case destroyStation   // fireplace / incinerator / overboard
+    case clockTamper      // clock / ship log / security terminal
+    case powerSwitch      // fusebox / breaker / generator
+    case disguiseStation  // shoe rack / locker / costume stand
+    case meetingBell      // roundtable bell / intercom / siren
+    case dropOff          // objective desk / chute / mailbox
+    case ventPass         // basement vent / dumbwaiter / hatch
+    case hauntable        // ghost can rattle or disturb
+}
+
 public struct FixtureDef: Codable, Sendable, Identifiable {
     public let id: String
     public let name: String
@@ -274,6 +313,39 @@ public struct FixtureDef: Codable, Sendable, Identifiable {
     public let y: Double
     public let kind: String
     public let payload: String?
+    public let capabilities: [FixtureCapability]?
+
+    public static func defaultCapabilities(forKind kind: String) -> Set<FixtureCapability> {
+        switch kind {
+        case "fireplace", "incinerator", "furnace", "overboard":
+            return [.destroyStation, .hauntable]
+        case "clock", "logbook", "terminal":
+            return [.clockTamper, .hauntable]
+        case "fusebox", "breaker", "generator":
+            return [.powerSwitch, .hauntable]
+        case "shoeRack", "locker", "wardrobeRack":
+            return [.disguiseStation, .hauntable]
+        case "bell", "intercom", "siren":
+            return [.meetingBell, .hauntable]
+        case "objectiveDesk", "dropOff", "mailbox":
+            return [.dropOff, .hauntable]
+        case "vent", "hatch", "chute":
+            return [.ventPass, .hauntable]
+        default:
+            return [.hauntable]
+        }
+    }
+
+    public var effectiveCapabilities: Set<FixtureCapability> {
+        if let capabilities, !capabilities.isEmpty {
+            return Set(capabilities)
+        }
+        return Self.defaultCapabilities(forKind: kind)
+    }
+
+    public func hasCapability(_ capability: FixtureCapability) -> Bool {
+        effectiveCapabilities.contains(capability)
+    }
 }
 
 public struct SpawnPointDef: Codable, Sendable {
